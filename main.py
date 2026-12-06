@@ -1,6 +1,10 @@
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+from sqlalchemy import text
+
+from database import get_db
 
 app = FastAPI(
     title="GRC Automation Platform",
@@ -8,7 +12,6 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# CORS configuration (we will restrict origins after frontend setup)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -33,6 +36,23 @@ def health():
         "status": "healthy",
         "application": "GRC Automation"
     }
+
+
+@app.get("/db-check")
+def database_check(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {
+            "status": "success",
+            "database": "connected",
+            "message": "Neon PostgreSQL connection successful"
+        }
+    except Exception:
+        return {
+            "status": "error",
+            "database": "connection_failed",
+            "message": "Database connection could not be established"
+        }
 
 
 @app.get("/api/v1")
