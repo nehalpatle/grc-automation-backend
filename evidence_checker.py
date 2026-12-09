@@ -2,7 +2,10 @@
 import io
 import json
 import logging
+import os
 import re
+import statistics
+
 from datetime import date
 from pathlib import Path
 
@@ -17,6 +20,12 @@ from pypdf import PdfReader
 from docx import Document
 from pptx import Presentation
 
+import pytesseract
+import fitz
+
+from PIL import Image, ImageOps, ImageEnhance
+from pytesseract import Output
+
 from gemini_service import generate_gemini_response
 
 
@@ -26,6 +35,11 @@ router = APIRouter(
 )
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------
+# FILE CONFIGURATION
+# ---------------------------------------------------------
 
 MAX_FILE_SIZE = 20 * 1024 * 1024
 MAX_FILES = 50
@@ -55,6 +69,44 @@ SUPPORTED_EXTENSIONS = {
 IMAGE_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".webp", ".bmp"
 }
+
+
+# ---------------------------------------------------------
+# OCR CONFIGURATION
+# ---------------------------------------------------------
+
+TESSERACT_LANG = os.getenv(
+    "TESSERACT_LANG",
+    "eng+hin+por+jpn+fra+deu+spa"
+)
+
+OCR_MIN_CONFIDENCE = int(
+    os.getenv("OCR_MIN_CONFIDENCE", "35")
+)
+
+OCR_DPI = int(
+    os.getenv("OCR_DPI", "200")
+)
+
+MAX_OCR_PDF_PAGES = int(
+    os.getenv("MAX_OCR_PDF_PAGES", "100")
+)
+
+WINDOWS_TESSERACT_PATH = (
+    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+)
+
+CUSTOM_TESSERACT_PATH = os.getenv("TESSERACT_CMD")
+
+if CUSTOM_TESSERACT_PATH:
+    pytesseract.pytesseract.tesseract_cmd = (
+        CUSTOM_TESSERACT_PATH
+    )
+
+elif os.path.exists(WINDOWS_TESSERACT_PATH):
+    pytesseract.pytesseract.tesseract_cmd = (
+        WINDOWS_TESSERACT_PATH
+    )
 
 
 # ---------------------------------------------------------
@@ -127,6 +179,7 @@ async def read_and_validate_uploads(
                 "text": "",
                 "language": "Unknown",
                 "readability": "Blank",
+                "ocr_confidence": None,
                 "note": "The uploaded file is empty."
             })
             continue
@@ -140,6 +193,7 @@ async def read_and_validate_uploads(
                 "text": "",
                 "language": "Unknown",
                 "readability": "Not Reviewable",
+                "ocr_confidence": None,
                 "note": "Unsupported file format."
             })
             continue
@@ -168,6 +222,7 @@ def read_evaluation_workbook(content: bytes):
             io.BytesIO(content),
             data_only=True
         )
+
     except Exception as exc:
         raise HTTPException(
             status_code=400,
@@ -177,8 +232,12 @@ def read_evaluation_workbook(content: bytes):
     worksheet = workbook.active
 
     headers = {}
+    header_row = None
 
-    for row in worksheet.iter_rows(min_row=1, max_row=min(15, worksheet.max_row)):
+    for row in worksheet.iter_rows(
+        min_row=1,
+        max_row=min(15, worksheet.max_row)
+    ):
         for cell in row:
             if cell.value is not None:
                 normalized = str(cell.value).strip().lower()
@@ -190,7 +249,8 @@ def read_evaluation_workbook(content: bytes):
         ):
             header_row = row[0].row
             break
-    else:
+
+    if header_row is None:
         raise HTTPException(
             status_code=400,
             detail="Could not find the Control No. header in the evaluation workbook."
@@ -238,11 +298,24 @@ def read_evaluation_workbook(content: bytes):
 
     controls = []
 
-    for row_number in range(header_row + 1, worksheet.max_row + 1):
-        control = worksheet.cell(row_number, control_col).value
+    for row_number in range(
+        header_row + 1,
+        worksheet.max_row + 1
+    ):
+        control = worksheet.cell(
+            row_number,
+            control_col
+        ).value
 
-        rule = worksheet.cell(row_number, rule_col).value
-        operation = worksheet.cell(row_number, operation_col).value
+        rule = worksheet.cell(
+            row_number,
+            rule_col
+        ).value
+
+        operation = worksheet.cell(
+            row_number,
+            operation_col
+        ).value
 
         if control is None:
             continue
@@ -251,7 +324,10 @@ def read_evaluation_workbook(content: bytes):
             "row_index": len(controls) + 1,
             "control": str(control),
             "version": (
-                worksheet.cell(row_number, version_col).value
+                worksheet.cell(
+                    row_number,
+                    version_col
+                ).value
                 if version_col else None
             ),
             "rule": rule,
@@ -266,7 +342,10 @@ def read_evaluation_workbook(content: bytes):
 
     entity = "Subsidiary"
 
-    for row in worksheet.iter_rows(min_row=1, max_row=min(10, worksheet.max_row)):
+    for row in worksheet.iter_rows(
+        min_row=1,
+        max_row=min(10, worksheet.max_row)
+    ):
         for cell in row:
             if cell.value and isinstance(cell.value, str):
                 value = cell.value.strip()
@@ -283,18 +362,300 @@ def read_evaluation_workbook(content: bytes):
 
 
 # ---------------------------------------------------------
-# EVIDENCE TEXT EXTRACTION
+# OCR IMAGE PREPROCESSING
+# ---------------------------------------------------------
+
+def preprocess_image(image):
+    """
+    Prepare an image for OCR.
+    The uploaded original is not modified.
+    """
+
+    image = ImageOps.exif_transpose(image)
+    image = image.convert("RGB")
+    image = ImageOps.grayscale(image)
+    image = ImageOps.autocontrast(image)
+    image = ImageEnhance.Contrast(image).enhance(1.5)
+
+    return image
+
+
+# ---------------------------------------------------------
+# OCR TEXT EXTRACTION
+# ---------------------------------------------------------
+
+def perform_ocr(image):
+    """
+    Extract text using configured Tesseract languages.
+
+    Returns:
+        extracted text
+        average OCR confidence
+    """
+
+    processed = preprocess_image(image)
+
+    config = "--oem 3 --psm 3"
+
+    data = pytesseract.image_to_data(
+        processed,
+        lang=TESSERACT_LANG,
+        config=config,
+        output_type=Output.DICT
+    )
+
+    words = []
+    confidence_values = []
+
+    for index, word in enumerate(data["text"]):
+        word = word.strip()
+
+        if not word:
+            continue
+
+        try:
+            confidence = float(data["conf"][index])
+
+        except (ValueError, TypeError):
+            confidence = -1
+
+        if confidence >= 0:
+            words.append(word)
+            confidence_values.append(confidence)
+
+    extracted_text = " ".join(words).strip()
+
+    average_confidence = (
+        round(statistics.mean(confidence_values), 2)
+        if confidence_values else 0
+    )
+
+    return extracted_text, average_confidence
+
+
+# ---------------------------------------------------------
+# IMAGE OCR
+# ---------------------------------------------------------
+
+def extract_image_ocr(content):
+    """
+    OCR for PNG, JPG, JPEG, WEBP and BMP files.
+    """
+
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            text, confidence = perform_ocr(image)
+
+    except pytesseract.TesseractNotFoundError:
+        return {
+            "text": "",
+            "language": "Unknown",
+            "readability": "Not Reviewable",
+            "ocr_confidence": None,
+            "note": (
+                "Tesseract OCR engine is not installed "
+                "or is not accessible."
+            )
+        }
+
+    except pytesseract.TesseractError as exc:
+        return {
+            "text": "",
+            "language": "Unknown",
+            "readability": "Not Reviewable",
+            "ocr_confidence": None,
+            "note": (
+                "OCR could not run. Check the installed "
+                f"language data and Tesseract configuration: {str(exc)}"
+            )
+        }
+
+    if not text:
+        return {
+            "text": "",
+            "language": "Unknown",
+            "readability": "Blank",
+            "ocr_confidence": confidence,
+            "note": "No readable text was detected by OCR."
+        }
+
+    if confidence < OCR_MIN_CONFIDENCE:
+        readability = "Not Reviewable"
+
+        note = (
+            f"Low OCR confidence ({confidence}%). "
+            "Human review is required."
+        )
+
+    else:
+        readability = "Text Extracted"
+
+        note = (
+            "Text extracted using OCR. "
+            f"Average OCR confidence: {confidence}%."
+        )
+
+    return {
+        "text": text[:30000],
+        "language": "Not Yet Determined",
+        "readability": readability,
+        "ocr_confidence": confidence,
+        "note": note
+    }
+
+
+# ---------------------------------------------------------
+# PDF TEXT EXTRACTION + SCANNED PDF OCR
 # ---------------------------------------------------------
 
 def extract_pdf(content):
-    reader = PdfReader(io.BytesIO(content))
-    pages = []
+    """
+    Extract embedded PDF text first.
 
-    for page in reader.pages:
-        pages.append(page.extract_text() or "")
+    If a page has no extractable text, OCR is attempted.
 
-    return "\n".join(pages)
+    OCR is limited to MAX_OCR_PDF_PAGES pages per document.
+    """
 
+    try:
+        pdf_reader = PdfReader(io.BytesIO(content))
+
+        pdf_document = fitz.open(
+            stream=content,
+            filetype="pdf"
+        )
+
+    except Exception as exc:
+        raise ValueError(
+            f"Could not open PDF: {str(exc)}"
+        )
+
+    extracted_pages = []
+    confidence_values = []
+    ocr_pages = []
+    skipped_pages = []
+    ocr_processed_count = 0
+    ocr_error = None
+
+    try:
+        for page_number, page in enumerate(pdf_document):
+
+            page_text = ""
+
+            try:
+                if page_number < len(pdf_reader.pages):
+                    page_text = (
+                        pdf_reader.pages[page_number].extract_text()
+                        or ""
+                    ).strip()
+
+            except Exception:
+                page_text = ""
+
+            if page_text:
+                extracted_pages.append(page_text)
+                continue
+
+            if ocr_processed_count >= MAX_OCR_PDF_PAGES:
+                skipped_pages.append(page_number + 1)
+                extracted_pages.append("")
+                continue
+
+            ocr_processed_count += 1
+
+            try:
+                pixmap = page.get_pixmap(
+                    dpi=OCR_DPI,
+                    alpha=False
+                )
+
+                image = Image.open(
+                    io.BytesIO(
+                        pixmap.tobytes("png")
+                    )
+                )
+
+                ocr_text, confidence = perform_ocr(image)
+
+                if ocr_text:
+                    extracted_pages.append(ocr_text)
+                    confidence_values.append(confidence)
+                    ocr_pages.append(page_number + 1)
+
+                else:
+                    extracted_pages.append("")
+
+            except (
+                pytesseract.TesseractNotFoundError,
+                pytesseract.TesseractError
+            ) as exc:
+
+                ocr_error = str(exc)
+                extracted_pages.append("")
+
+            except Exception as exc:
+
+                logger.exception(
+                    "OCR failed on PDF page %s",
+                    page_number + 1
+                )
+
+                ocr_error = str(exc)
+                extracted_pages.append("")
+
+    finally:
+        pdf_document.close()
+
+    full_text = "\n\n".join(
+        text
+        for text in extracted_pages
+        if text
+    ).strip()
+
+    average_confidence = (
+        round(statistics.mean(confidence_values), 2)
+        if confidence_values else None
+    )
+
+    notes = []
+
+    if ocr_pages:
+        notes.append(
+            f"OCR processed {len(ocr_pages)} scanned page(s)."
+        )
+
+        notes.append(
+            f"Average OCR confidence: {average_confidence}%."
+        )
+
+    if skipped_pages:
+        notes.append(
+            f"OCR page limit reached. "
+            f"{len(skipped_pages)} page(s) were not OCR-processed."
+        )
+
+    if ocr_error:
+        notes.append(
+            f"Some pages could not be OCR-processed: {ocr_error}"
+        )
+
+    if not notes:
+        notes.append(
+            "Text extracted directly from PDF."
+        )
+
+    return {
+        "text": full_text[:30000],
+        "ocr_confidence": average_confidence,
+        "ocr_pages": ocr_pages,
+        "skipped_ocr_pages": skipped_pages,
+        "note": " ".join(notes)
+    }
+
+
+# ---------------------------------------------------------
+# DOCX EXTRACTION
+# ---------------------------------------------------------
 
 def extract_docx(content):
     document = Document(io.BytesIO(content))
@@ -308,29 +669,46 @@ def extract_docx(content):
     for table in document.tables:
         for row in table.rows:
             paragraphs.append(
-                " | ".join(cell.text for cell in row.cells)
+                " | ".join(
+                    cell.text
+                    for cell in row.cells
+                )
             )
 
     return "\n".join(paragraphs)
 
 
+# ---------------------------------------------------------
+# PPTX EXTRACTION
+# ---------------------------------------------------------
+
 def extract_pptx(content):
     presentation = Presentation(io.BytesIO(content))
+
     parts = []
 
     for slide in presentation.slides:
+
         for shape in slide.shapes:
+
             if hasattr(shape, "text") and shape.text.strip():
                 parts.append(shape.text)
 
             if shape.has_table:
                 for row in shape.table.rows:
                     parts.append(
-                        " | ".join(cell.text for cell in row.cells)
+                        " | ".join(
+                            cell.text
+                            for cell in row.cells
+                        )
                     )
 
     return "\n".join(parts)
 
+
+# ---------------------------------------------------------
+# XLSX EXTRACTION
+# ---------------------------------------------------------
 
 def extract_xlsx(content):
     workbook = load_workbook(
@@ -341,9 +719,13 @@ def extract_xlsx(content):
     parts = []
 
     for worksheet in workbook.worksheets:
-        parts.append(f"Sheet: {worksheet.title}")
+
+        parts.append(
+            f"Sheet: {worksheet.title}"
+        )
 
         for row in worksheet.iter_rows(values_only=True):
+
             values = [
                 str(value)
                 for value in row
@@ -351,27 +733,61 @@ def extract_xlsx(content):
             ]
 
             if values:
-                parts.append(" | ".join(values))
+                parts.append(
+                    " | ".join(values)
+                )
 
     return "\n".join(parts)
 
+
+# ---------------------------------------------------------
+# MAIN EVIDENCE EXTRACTION
+# ---------------------------------------------------------
 
 def extract_evidence(filename, content):
     extension = Path(filename).suffix.lower()
 
     try:
+
         if extension in IMAGE_EXTENSIONS:
-            return {
-                "text": "",
-                "language": "Unknown",
-                "readability": "Not Reviewable",
-                "note": (
-                    "Image OCR and visual inspection are not implemented."
-                )
-            }
+            return extract_image_ocr(content)
 
         if extension == ".pdf":
-            text = extract_pdf(content)
+
+            pdf_result = extract_pdf(content)
+
+            text = pdf_result["text"]
+
+            if not text:
+                readability = "Not Reviewable"
+
+            elif (
+                pdf_result["ocr_confidence"] is not None
+                and pdf_result["ocr_confidence"] < OCR_MIN_CONFIDENCE
+            ):
+                readability = "Not Reviewable"
+
+            elif pdf_result["skipped_ocr_pages"]:
+                readability = "Not Reviewable"
+
+            elif "could not be OCR-processed" in pdf_result["note"]:
+                readability = "Not Reviewable"
+
+            else:
+                readability = "Text Extracted"
+
+            if not text and not pdf_result["note"]:
+                readability = "Blank"
+
+            return {
+                "text": text,
+                "language": "Not Yet Determined",
+                "readability": readability,
+                "ocr_confidence": pdf_result["ocr_confidence"],
+                "note": pdf_result["note"],
+                "ocr_pages": pdf_result["ocr_pages"],
+                "skipped_ocr_pages": pdf_result["skipped_ocr_pages"]
+            }
 
         elif extension == ".docx":
             text = extract_docx(content)
@@ -393,6 +809,7 @@ def extract_evidence(filename, content):
                 "text": "",
                 "language": "Unknown",
                 "readability": "Not Reviewable",
+                "ocr_confidence": None,
                 "note": "Unsupported file format."
             }
 
@@ -401,6 +818,7 @@ def extract_evidence(filename, content):
                 "text": "",
                 "language": "Unknown",
                 "readability": "Blank",
+                "ocr_confidence": None,
                 "note": "No readable text was extracted."
             }
 
@@ -408,10 +826,12 @@ def extract_evidence(filename, content):
             "text": text[:30000],
             "language": "Not Yet Determined",
             "readability": "Text Extracted",
+            "ocr_confidence": None,
             "note": ""
         }
 
     except Exception as exc:
+
         logger.exception(
             "Evidence extraction failed for %s",
             filename
@@ -421,6 +841,7 @@ def extract_evidence(filename, content):
             "text": "",
             "language": "Unknown",
             "readability": "Corrupted - Not Readable",
+            "ocr_confidence": None,
             "note": str(exc)
         }
 
@@ -430,11 +851,14 @@ def extract_evidence(filename, content):
 # ---------------------------------------------------------
 
 def parse_ai_json(response):
+
     if isinstance(response, dict):
         return response
 
     if not isinstance(response, str):
-        raise ValueError("AI response was not text or JSON.")
+        raise ValueError(
+            "AI response was not text or JSON."
+        )
 
     cleaned = response.strip()
 
@@ -453,6 +877,7 @@ def parse_ai_json(response):
 
     try:
         return json.loads(cleaned)
+
     except json.JSONDecodeError:
         pass
 
@@ -460,9 +885,13 @@ def parse_ai_json(response):
     end = cleaned.rfind("}")
 
     if start >= 0 and end > start:
-        return json.loads(cleaned[start:end + 1])
+        return json.loads(
+            cleaned[start:end + 1]
+        )
 
-    raise ValueError("Could not parse JSON from AI response.")
+    raise ValueError(
+        "Could not parse JSON from AI response."
+    )
 
 
 # ---------------------------------------------------------
@@ -470,13 +899,17 @@ def parse_ai_json(response):
 # ---------------------------------------------------------
 
 def build_language_prompt(evidence_data):
+
     evidence_summary = []
 
     for item in evidence_data:
+
         evidence_summary.append({
             "filename": item["filename"],
             "readable_text": item["text"][:5000],
-            "readability": item["readability"]
+            "readability": item["readability"],
+            "ocr_confidence": item.get("ocr_confidence"),
+            "ocr_note": item.get("note", "")
         })
 
     return f"""
@@ -502,62 +935,93 @@ Return ONLY valid JSON in this exact structure:
 }}
 
 Rules:
+
 - Use only the exact filenames supplied.
-- If the file is unreadable, blank, or an image without OCR, use "Unknown".
+- If the file is unreadable or blank, use "Unknown".
+- If text was extracted through OCR, identify its language from the extracted text.
+- Low OCR confidence does not mean the language is automatically Unknown.
 - If multiple languages are present, identify the primary language and mention other languages in the language field.
 - English-only content should have is_non_english=false.
 - Unknown language should have is_non_english=false.
 
 Documents:
+
 {json.dumps(evidence_summary, ensure_ascii=False)}
 """
 
 
-def inspect_languages(evidence_data):
+# IMPORTANT: This function is asynchronous because
+# generate_gemini_response() is asynchronous.
+async def inspect_languages(evidence_data):
+
     files = []
 
     readable_items = [
-        item for item in evidence_data
+        item
+        for item in evidence_data
         if item["text"].strip()
+        and item["readability"] not in [
+            "Blank",
+            "Corrupted - Not Readable"
+        ]
     ]
 
     ai_files = {}
 
     if readable_items:
-        prompt = build_language_prompt(readable_items)
+
+        prompt = build_language_prompt(
+            readable_items
+        )
 
         try:
-            response = generate_gemini_response(prompt)
+
+            # FIX: Await the asynchronous AI function.
+            response = await generate_gemini_response(prompt)
+
             result = parse_ai_json(response)
 
             for item in result.get("files", []):
+
                 filename = item.get("filename")
 
                 if filename:
                     ai_files[filename] = item
 
         except Exception:
-            logger.exception("Language inspection failed.")
+
+            logger.exception(
+                "Language inspection failed."
+            )
 
     for item in evidence_data:
-        detected = ai_files.get(item["filename"], {})
+
+        detected = ai_files.get(
+            item["filename"],
+            {}
+        )
 
         if item["readability"] in [
             "Blank",
-            "Not Reviewable",
             "Corrupted - Not Readable"
-        ]:
+        ] or not item["text"].strip():
+
             language = "Unknown"
             non_english = False
             confidence = "Low"
+
         else:
+
             language = detected.get(
                 "language",
                 "Unknown"
             )
 
             non_english = bool(
-                detected.get("is_non_english", False)
+                detected.get(
+                    "is_non_english",
+                    False
+                )
             )
 
             confidence = detected.get(
@@ -570,11 +1034,16 @@ def inspect_languages(evidence_data):
             "language": language,
             "is_non_english": non_english,
             "confidence": confidence,
-            "readability": item["readability"]
+            "readability": item["readability"],
+            "ocr_confidence": item.get("ocr_confidence")
         })
 
     return files
 
+
+# ---------------------------------------------------------
+# MODULE 01 LANGUAGE INSPECTION ENDPOINT
+# ---------------------------------------------------------
 
 @router.post("/inspect")
 async def inspect_evidence_languages(
@@ -583,7 +1052,7 @@ async def inspect_evidence_languages(
 ):
     """
     Stage 1:
-    Inspect evidence languages before the completeness review.
+    Inspect evidence languages before completeness review.
     """
 
     await read_upload(evaluation_file)
@@ -595,13 +1064,16 @@ async def inspect_evidence_languages(
         )
 
     evidence_data = []
+
     total_size = 0
 
     for upload in evidence_files:
+
         if not upload.filename:
             continue
 
         content = await read_upload(upload)
+
         total_size += len(content)
 
         if total_size > MAX_TOTAL_SIZE:
@@ -613,11 +1085,15 @@ async def inspect_evidence_languages(
         extension = Path(upload.filename).suffix.lower()
 
         if extension not in SUPPORTED_EXTENSIONS:
+
             evidence_data.append({
                 "filename": upload.filename,
                 "text": "",
-                "readability": "Not Reviewable"
+                "readability": "Not Reviewable",
+                "ocr_confidence": None,
+                "note": "Unsupported file format."
             })
+
             continue
 
         extracted = extract_evidence(
@@ -627,22 +1103,32 @@ async def inspect_evidence_languages(
 
         evidence_data.append({
             "filename": upload.filename,
-            "text": extracted["text"],
-            "readability": extracted["readability"]
+            **extracted
         })
 
-    language_results = inspect_languages(evidence_data)
+    # FIX: Await asynchronous language inspection.
+    language_results = await inspect_languages(
+        evidence_data
+    )
 
     non_english_files = [
-        item for item in language_results
+        item
+        for item in language_results
         if item["is_non_english"]
     ]
 
     return JSONResponse({
+
         "success": True,
+
         "files": language_results,
-        "non_english_detected": len(non_english_files) > 0,
+
+        "non_english_detected": (
+            len(non_english_files) > 0
+        ),
+
         "non_english_files": non_english_files,
+
         "message": (
             "Non-English evidence detected."
             if non_english_files
@@ -660,22 +1146,41 @@ def build_analysis_prompt(
     evidence_data,
     translation_choice
 ):
+
     evidence_payload = []
 
     for item in evidence_data:
+
         evidence_payload.append({
+
             "filename": item["filename"],
+
             "text": item["text"][:30000],
+
             "readability": item["readability"],
-            "note": item["note"]
+
+            "ocr_confidence": item.get("ocr_confidence"),
+
+            "note": item["note"],
+
+            "ocr_pages": item.get("ocr_pages", []),
+
+            "skipped_ocr_pages": item.get(
+                "skipped_ocr_pages",
+                []
+            )
         })
 
     translation_instruction = (
+
         "You may translate non-English evidence internally into English "
         "for understanding and summarization. Preserve the original "
         "language in the Language field. Do not invent missing content."
+
         if translation_choice == "yes"
+
         else
+
         "Do not translate the evidence. Analyze the original-language "
         "content where possible. Preserve the original language in "
         "the Language field."
@@ -694,9 +1199,11 @@ Do not certify that a requirement is fulfilled.
 Do not invent evidence, filenames, references, or document content.
 
 TRANSLATION INSTRUCTION:
+
 {translation_instruction}
 
 For every control:
+
 - Preserve the supplied Control No. exactly.
 - Identify evidence relevant to the Rule Requirement.
 - Identify evidence relevant to the Operation Requirement.
@@ -705,26 +1212,38 @@ For every control:
 - Summarize what the submitted evidence appears to contain.
 - Identify missing evidence or information.
 - Do not treat a filename alone as proof of evidence content.
+- Do not treat OCR text as proof of document authenticity.
+- OCR confidence is an indicator of text extraction quality, not evidence validity.
+- If relevant evidence cannot be reliably reviewed, use Not Reviewable.
 
 Allowed evidence statuses:
+
 - Submitted
 - Missing
 - Not Reviewable
 
 Allowed sufficiency levels:
+
 - Submitted
 - Partial
 - Missing
 - Not Reviewable
 
 Readability:
+
 - Text Extracted
 - Blank
 - Corrupted - Not Readable
 - Not Reviewable
 
-If a document is an image and OCR is unavailable, mark its readability
-as Not Reviewable. Do not assume its contents.
+If an image has no OCR text, mark its readability as Not Reviewable.
+Do not assume its contents.
+
+If OCR has low confidence, treat the extracted content cautiously
+and identify it as requiring human review.
+
+If a scanned PDF contains pages that were not OCR-processed,
+do not assume those pages contain no evidence.
 
 Return ONLY valid JSON using this structure:
 
@@ -752,19 +1271,32 @@ Return ONLY valid JSON using this structure:
 }}
 
 All controls must appear in results.
+
 If no evidence supports a requirement, use Missing.
+
 If relevant evidence exists but cannot be reviewed, use Not Reviewable.
+
 Do not include filenames that were not uploaded.
 
 CONTROLS:
+
 {json.dumps(controls, ensure_ascii=False, default=str)}
 
 UPLOADED EVIDENCE:
+
 {json.dumps(evidence_payload, ensure_ascii=False)}
 """
 
 
-def normalize_filename_list(value, valid_filenames):
+# ---------------------------------------------------------
+# AI RESULT NORMALIZATION
+# ---------------------------------------------------------
+
+def normalize_filename_list(
+    value,
+    valid_filenames
+):
+
     if not isinstance(value, list):
         return []
 
@@ -776,24 +1308,39 @@ def normalize_filename_list(value, valid_filenames):
     ]
 
 
-def normalize_status(value, allowed, default):
+def normalize_status(
+    value,
+    allowed,
+    default
+):
+
     if value in allowed:
         return value
+
     return default
 
 
-def normalize_ai_results(ai_result, controls, evidence_data):
+def normalize_ai_results(
+    ai_result,
+    controls,
+    evidence_data
+):
+
     valid_filenames = {
         item["filename"]
         for item in evidence_data
     }
 
-    returned = ai_result.get("results", [])
+    returned = ai_result.get(
+        "results",
+        []
+    )
 
     by_row = {}
     by_control = {}
 
     for result in returned:
+
         if not isinstance(result, dict):
             continue
 
@@ -805,15 +1352,27 @@ def normalize_ai_results(ai_result, controls, evidence_data):
         control = result.get("control")
 
         if control is not None:
-            by_control.setdefault(str(control), []).append(result)
+
+            by_control.setdefault(
+                str(control),
+                []
+            ).append(result)
 
     normalized = []
 
     for control in controls:
-        result = by_row.get(str(control["row_index"]))
+
+        result = by_row.get(
+            str(control["row_index"])
+        )
 
         if result is None:
-            matches = by_control.get(control["control"], [])
+
+            matches = by_control.get(
+                control["control"],
+                []
+            )
+
             if matches:
                 result = matches.pop(0)
 
@@ -832,24 +1391,38 @@ def normalize_ai_results(ai_result, controls, evidence_data):
 
         rule_status = normalize_status(
             result.get("rule_status"),
-            ["Submitted", "Missing", "Not Reviewable"],
+            [
+                "Submitted",
+                "Missing",
+                "Not Reviewable"
+            ],
             "Missing"
         )
 
         operation_status = normalize_status(
             result.get("operation_status"),
-            ["Submitted", "Missing", "Not Reviewable"],
+            [
+                "Submitted",
+                "Missing",
+                "Not Reviewable"
+            ],
             "Missing"
         )
 
         sufficiency = normalize_status(
             result.get("sufficiency"),
-            ["Submitted", "Partial", "Missing", "Not Reviewable"],
+            [
+                "Submitted",
+                "Partial",
+                "Missing",
+                "Not Reviewable"
+            ],
             "Missing"
         )
 
-        # Do not allow an AI result to mark evidence as submitted
-        # when it has not identified an uploaded filename.
+        # Do not allow an AI result to mark evidence
+        # as submitted without identifying an uploaded filename.
+
         if not rule_files and rule_status == "Submitted":
             rule_status = "Missing"
 
@@ -857,17 +1430,31 @@ def normalize_ai_results(ai_result, controls, evidence_data):
             operation_status = "Missing"
 
         normalized.append({
+
             **control,
+
             "rule_files": rule_files,
+
             "operation_files": operation_files,
+
             "evidence_summary": str(
-                result.get("evidence_summary", "")
+                result.get(
+                    "evidence_summary",
+                    ""
+                )
             ),
+
             "rule_status": rule_status,
+
             "operation_status": operation_status,
+
             "sufficiency": sufficiency,
+
             "missing_evidence": str(
-                result.get("missing_evidence", "")
+                result.get(
+                    "missing_evidence",
+                    ""
+                )
             )
         })
 
@@ -884,12 +1471,15 @@ def create_review_workbook(
     evidence_data,
     language_results
 ):
+
     workbook = Workbook()
 
     worksheet = workbook.active
     worksheet.title = "Evidence Completeness Review"
 
-    summary_sheet = workbook.create_sheet("Summary")
+    summary_sheet = workbook.create_sheet(
+        "Summary"
+    )
 
     worksheet.append(OUTPUT_COLUMNS)
 
@@ -904,6 +1494,7 @@ def create_review_workbook(
     }
 
     for result in normalized_results:
+
         filenames = list(dict.fromkeys(
             result["rule_files"] + result["operation_files"]
         ))
@@ -924,9 +1515,11 @@ def create_review_workbook(
             for name in filenames
         ]
 
-        languages = "; ".join(
-            dict.fromkeys(related_languages)
-        ) if related_languages else "N/A"
+        languages = (
+            "; ".join(dict.fromkeys(related_languages))
+            if related_languages
+            else "N/A"
+        )
 
         readability_values = [
             item["readability"]
@@ -935,12 +1528,16 @@ def create_review_workbook(
 
         if not related_items:
             readability = "N/A"
+
         elif "Not Reviewable" in readability_values:
             readability = "Not Reviewable"
+
         elif "Corrupted - Not Readable" in readability_values:
             readability = "Corrupted - Not Readable"
+
         elif "Blank" in readability_values:
             readability = "Blank"
+
         else:
             readability = "Text Extracted"
 
@@ -950,32 +1547,73 @@ def create_review_workbook(
             result["rule_status"] == "Missing"
             or result["operation_status"] == "Missing"
         ):
-            missing = "Evidence not identified for one or more requirements."
+
+            missing = (
+                "Evidence not identified for one or more requirements."
+            )
 
         worksheet.append([
+
             result["control"],
-            result["version"] if result["version"] is not None else "",
-            result["rule"] if result["rule"] is not None else "",
+
+            (
+                result["version"]
+                if result["version"] is not None
+                else ""
+            ),
+
+            (
+                result["rule"]
+                if result["rule"] is not None
+                else ""
+            ),
+
             result["rule_status"],
-            result["operation"] if result["operation"] is not None else "",
+
+            (
+                result["operation"]
+                if result["operation"] is not None
+                else ""
+            ),
+
             result["operation_status"],
+
             submitted_files,
+
             result["evidence_summary"],
+
             languages,
+
             readability,
+
             result["sufficiency"],
+
             missing
         ])
 
-    # Summary sheet
-    summary_sheet.append(["Evidence Completeness Review Summary"])
-    summary_sheet.append(["Generated Date", str(date.today())])
-    summary_sheet.append(["Total Controls", len(normalized_results)])
+    # -----------------------------------------------------
+    # SUMMARY SHEET
+    # -----------------------------------------------------
+
+    summary_sheet.append([
+        "Evidence Completeness Review Summary"
+    ])
+
+    summary_sheet.append([
+        "Generated Date",
+        str(date.today())
+    ])
+
+    summary_sheet.append([
+        "Total Controls",
+        len(normalized_results)
+    ])
 
     summary_sheet.append([
         "Controls with Rule Evidence",
         sum(
-            1 for item in normalized_results
+            1
+            for item in normalized_results
             if item["rule_status"] == "Submitted"
         )
     ])
@@ -983,7 +1621,8 @@ def create_review_workbook(
     summary_sheet.append([
         "Controls with Operation Evidence",
         sum(
-            1 for item in normalized_results
+            1
+            for item in normalized_results
             if item["operation_status"] == "Submitted"
         )
     ])
@@ -991,23 +1630,33 @@ def create_review_workbook(
     summary_sheet.append([
         "Controls with Missing Evidence",
         sum(
-            1 for item in normalized_results
-            if item["rule_status"] == "Missing"
-            or item["operation_status"] == "Missing"
+            1
+            for item in normalized_results
+            if (
+                item["rule_status"] == "Missing"
+                or item["operation_status"] == "Missing"
+            )
         )
     ])
 
     summary_sheet.append([
         "Controls Requiring Review",
         sum(
-            1 for item in normalized_results
-            if item["rule_status"] == "Not Reviewable"
-            or item["operation_status"] == "Not Reviewable"
+            1
+            for item in normalized_results
+            if (
+                item["rule_status"] == "Not Reviewable"
+                or item["operation_status"] == "Not Reviewable"
+            )
         )
     ])
 
     summary_sheet.append([])
-    summary_sheet.append(["Uploaded Evidence Files"])
+
+    summary_sheet.append([
+        "Uploaded Evidence Files"
+    ])
+
     summary_sheet.append([
         "Filename",
         "Language",
@@ -1015,18 +1664,28 @@ def create_review_workbook(
     ])
 
     for item in evidence_data:
+
         language = language_by_name.get(
             item["filename"],
             {}
-        ).get("language", "Unknown")
+        ).get(
+            "language",
+            "Unknown"
+        )
 
         summary_sheet.append([
+
             item["filename"],
+
             language,
+
             item["readability"]
         ])
 
-    # Formatting
+    # -----------------------------------------------------
+    # FORMATTING
+    # -----------------------------------------------------
+
     header_fill = PatternFill(
         fill_type="solid",
         fgColor="17365D"
@@ -1044,22 +1703,31 @@ def create_review_workbook(
         )
     )
 
-    for sheet in [worksheet, summary_sheet]:
+    for sheet in [
+        worksheet,
+        summary_sheet
+    ]:
+
         sheet.freeze_panes = "A2"
 
         for row in sheet.iter_rows():
+
             for cell in row:
+
                 cell.alignment = Alignment(
                     vertical="top",
                     wrap_text=True
                 )
+
                 cell.border = thin_border
 
         for cell in sheet[1]:
+
             cell.fill = header_fill
             cell.font = header_font
 
     for cell in summary_sheet[9]:
+
         cell.fill = header_fill
         cell.font = header_font
 
@@ -1068,18 +1736,25 @@ def create_review_workbook(
         35, 50, 22, 25, 20, 45
     ]
 
-    for index, width in enumerate(widths, start=1):
+    for index, width in enumerate(
+        widths,
+        start=1
+    ):
+
         worksheet.column_dimensions[
             get_column_letter(index)
         ].width = width
 
     for column in range(1, 4):
+
         summary_sheet.column_dimensions[
             get_column_letter(column)
         ].width = 38
 
     output = io.BytesIO()
+
     workbook.save(output)
+
     output.seek(0)
 
     return output
@@ -1091,10 +1766,15 @@ def create_review_workbook(
 
 @router.post("/check")
 async def check_evidence_completeness(
+
     evaluation_file: UploadFile = File(...),
+
     evidence_files: list[UploadFile] = File(default=[]),
+
     all_evidence_uploaded: bool = Form(False),
+
     translation_choice: str = Form("not_required")
+
 ):
     """
     Stage 2:
@@ -1102,6 +1782,7 @@ async def check_evidence_completeness(
     """
 
     if not all_evidence_uploaded:
+
         raise HTTPException(
             status_code=400,
             detail=(
@@ -1115,6 +1796,7 @@ async def check_evidence_completeness(
         "no",
         "not_required"
     ]:
+
         raise HTTPException(
             status_code=400,
             detail="Invalid translation choice."
@@ -1131,14 +1813,21 @@ async def check_evidence_completeness(
         evaluation_content
     )
 
-    language_results = inspect_languages(evidence_data)
+    # FIX: Await asynchronous language inspection.
+    language_results = await inspect_languages(
+        evidence_data
+    )
 
     non_english_detected = any(
         item["is_non_english"]
         for item in language_results
     )
 
-    if non_english_detected and translation_choice == "not_required":
+    if (
+        non_english_detected
+        and translation_choice == "not_required"
+    ):
+
         raise HTTPException(
             status_code=400,
             detail=(
@@ -1154,11 +1843,31 @@ async def check_evidence_completeness(
     )
 
     try:
-        response = generate_gemini_response(prompt)
-        ai_result = parse_ai_json(response)
+
+        # FIX: Await the asynchronous AI response.
+        response = await generate_gemini_response(
+            prompt
+        )
+
+        ai_result = parse_ai_json(
+            response
+        )
+
+        if not isinstance(ai_result, dict):
+            raise ValueError(
+                "AI response JSON must be an object."
+            )
+
+        if not isinstance(ai_result.get("results"), list):
+            raise ValueError(
+                "AI response JSON does not contain a valid results list."
+            )
 
     except Exception as exc:
-        logger.exception("Evidence completeness analysis failed.")
+
+        logger.exception(
+            "Evidence completeness analysis failed."
+        )
 
         raise HTTPException(
             status_code=502,
@@ -1194,14 +1903,20 @@ async def check_evidence_completeness(
     )
 
     return StreamingResponse(
+
         output,
+
         media_type=(
             "application/vnd.openxmlformats-officedocument."
             "spreadsheetml.sheet"
         ),
+
         headers={
+
             "Content-Disposition": (
                 f'attachment; filename="{filename}"'
             )
+
         }
+
     )
