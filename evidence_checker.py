@@ -1,17 +1,16 @@
 
 import io
 import json
-import re
 import logging
+import re
 from datetime import date
 from pathlib import Path
-from urllib.parse import quote
 
-from fastapi import APIRouter, UploadFile, File, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException
+from fastapi.responses import StreamingResponse, JSONResponse
 
 from openpyxl import load_workbook, Workbook
-from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 from pypdf import PdfReader
@@ -20,9 +19,13 @@ from pptx import Presentation
 
 from gemini_service import generate_gemini_response
 
-logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1/evidence", tags=["Evidence Checker"])
+router = APIRouter(
+    prefix="/api/v1/evidence",
+    tags=["Evidence Checker"]
+)
+
+logger = logging.getLogger(__name__)
 
 MAX_FILE_SIZE = 20 * 1024 * 1024
 MAX_FILES = 50
@@ -40,830 +43,50 @@ OUTPUT_COLUMNS = [
     "Language",
     "Readability & Visibility",
     "Sufficiency Level",
-    "Missing Evidence",
+    "Missing Evidence"
 ]
 
-READABILITY_VALUES = [
-    "Clear and Readable",
-    "Blurry",
-    "Partially Visible",
-    "Cropped",
-    "Blank",
-    "Corrupted - Not Readable",
-]
+SUPPORTED_EXTENSIONS = {
+    ".pdf", ".docx", ".pptx", ".xlsx",
+    ".txt", ".csv", ".log",
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp"
+}
 
-LANGUAGE_VALUES = [
-    "English", "Japanese", "Chinese", "Mixed", "Other", "N/A"
-]
-
-STATUS_VALUES = ["Submitted", "Missing", "Not Reviewable"]
-
-SUFFICIENCY_VALUES = [
-    "Submitted", "Partial", "Missing", "Not Reviewable"
-]
+IMAGE_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp"
+}
 
 
-def clean_text(value):
-    if value is None:
-        return ""
-    return str(value).strip()
+# ---------------------------------------------------------
+# FILE VALIDATION
+# ---------------------------------------------------------
 
+async def read_upload(upload: UploadFile):
+    content = await upload.read()
 
-def normalize_header(value):
-    return re.sub(
-        r"[^a-z0-9]",
-        "",
-        clean_text(value).lower()
-    )
-
-
-def find_column(headers, aliases):
-    normalized = [normalize_header(x) for x in headers]
-
-    for alias in aliases:
-        target = normalize_header(alias)
-        if target in normalized:
-            return normalized.index(target)
-
-    return None
-
-
-def safe_filename(filename):
-    return Path(filename or "unnamed_file").name
-
-
-def read_evaluation_workbook(content):
-    try:
-        workbook = load_workbook(
-            io.BytesIO(content),
-            read_only=True,
-            data_only=True
-        )
-    except Exception as exc:
+    if len(content) > MAX_FILE_SIZE:
         raise HTTPException(
-            status_code=400,
-            detail="Invalid evaluation workbook. Please upload a valid .xlsx file."
-        ) from exc
-
-    controls = []
-    found_header = False
-    entity_name = "Entity"
-
-    required = {
-        "control": ["Control Number", "Control No.", "Control No", "Control"],
-        "rule": ["Rule Requirement"],
-        "operation": ["Operation Requirement"],
-    }
-
-    for sheet in workbook.worksheets:
-        for row_number, row in enumerate(
-            sheet.iter_rows(values_only=True),
-            start=1
-        ):
-            if row_number > 40:
-                break
-
-            headers = [clean_text(x) for x in row]
-
-            control_col = find_column(headers, required["control"])
-            rule_col = find_column(headers, required["rule"])
-            operation_col = find_column(headers, required["operation"])
-
-            if None in (control_col, rule_col, operation_col):
-                continue
-
-            version_col = find_column(
-                headers,
-                ["Version", "ATSG Version"]
-            )
-
-            found_header = True
-
-            for data_row in sheet.iter_rows(
-                min_row=row_number + 1,
-                values_only=True
-            ):
-                control = (
-                    data_row[control_col]
-                    if control_col < len(data_row)
-                    else None
-                )
-
-                if control is None or not clean_text(control):
-                    continue
-
-                rule = (
-                    data_row[rule_col]
-                    if rule_col < len(data_row)
-                    else None
-                )
-
-                operation = (
-                    data_row[operation_col]
-                    if operation_col < len(data_row)
-                    else None
-                )
-
-                version = (
-                    data_row[version_col]
-                    if version_col is not None
-                    and version_col < len(data_row)
-                    else "N/A"
-                )
-
-                controls.append({
-                    "control": clean_text(control),
-                    "version": clean_text(version) or "N/A",
-                    "rule": clean_text(rule) or "N/A",
-                    "operation": clean_text(operation) or "N/A",
-                })
-
-            break
-
-        if found_header:
-            break
-
-    # Read subsidiary/entity name from workbook metadata.
-    for sheet in workbook.worksheets:
-        for row in sheet.iter_rows(
-            min_row=1,
-            max_row=min(sheet.max_row, 20),
-            values_only=True
-        ):
-            values = [clean_text(x) for x in row]
-
-            for index, value in enumerate(values):
-                if normalize_header(value) in [
-                    "subsidiaryname",
-                    "entityname",
-                    "companyname",
-                    "subsidiary",
-                ]:
-                    if index + 1 < len(values) and values[index + 1]:
-                        entity_name = values[index + 1]
-                        break
-
-            if entity_name != "Entity":
-                break
-
-        if entity_name != "Entity":
-            break
-
-    workbook.close()
-
-    if not found_header:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Required columns were not found. "
-                "The workbook must contain Control Number, "
-                "Rule Requirement and Operation Requirement."
-            )
+            status_code=413,
+            detail=f"{upload.filename} exceeds the 20 MB file limit."
         )
 
-    if not controls:
-        raise HTTPException(
-            status_code=400,
-            detail="No control records were found."
-        )
+    return content
 
-    return controls, entity_name
 
-
-def extract_pdf(content):
-    reader = PdfReader(io.BytesIO(content))
-    parts = []
-
-    for number, page in enumerate(reader.pages, start=1):
-        parts.append(f"Page {number}")
-        parts.append(page.extract_text() or "")
-
-    return "\n".join(parts)
-
-
-def extract_docx(content):
-    document = Document(io.BytesIO(content))
-    parts = []
-
-    for paragraph in document.paragraphs:
-        if paragraph.text.strip():
-            parts.append(paragraph.text)
-
-    for table_number, table in enumerate(document.tables, start=1):
-        parts.append(f"Table {table_number}")
-
-        for row in table.rows:
-            parts.append(" | ".join(cell.text for cell in row.cells))
-
-    return "\n".join(parts)
-
-
-def extract_pptx(content):
-    presentation = Presentation(io.BytesIO(content))
-    parts = []
-
-    for slide_number, slide in enumerate(
-        presentation.slides,
-        start=1
-    ):
-        parts.append(f"Slide {slide_number}")
-
-        for shape in slide.shapes:
-            if hasattr(shape, "text") and shape.text.strip():
-                parts.append(shape.text)
-
-    return "\n".join(parts)
-
-
-def extract_xlsx(content):
-    workbook = load_workbook(
-        io.BytesIO(content),
-        read_only=True,
-        data_only=True
-    )
-
-    parts = []
-
-    for sheet in workbook.worksheets:
-        parts.append(f"Sheet: {sheet.title}")
-
-        for row_number, row in enumerate(
-            sheet.iter_rows(values_only=True),
-            start=1
-        ):
-            values = [
-                clean_text(value)
-                for value in row
-                if value is not None
-            ]
-
-            if values:
-                parts.append(
-                    f"Row {row_number}: " + " | ".join(values)
-                )
-
-    workbook.close()
-    return "\n".join(parts)
-
-
-def extract_evidence(filename, content):
-    extension = Path(filename).suffix.lower()
-
-    try:
-        if extension == ".pdf":
-            extracted = extract_pdf(content)
-
-        elif extension == ".docx":
-            extracted = extract_docx(content)
-
-        elif extension == ".pptx":
-            extracted = extract_pptx(content)
-
-        elif extension == ".xlsx":
-            extracted = extract_xlsx(content)
-
-        elif extension in [".txt", ".csv", ".log"]:
-            extracted = content.decode("utf-8", errors="replace")
-
-        elif extension in [".png", ".jpg", ".jpeg", ".webp", ".bmp"]:
-            return {
-                "filename": filename,
-                "text": "",
-                "readability": "Not Reviewable",
-                "note": "Image uploaded. OCR/image inspection is not implemented.",
-            }
-
-        else:
-            return {
-                "filename": filename,
-                "text": "",
-                "readability": "Corrupted - Not Readable",
-                "note": "Unsupported file format.",
-            }
-
-        if not extracted.strip():
-            return {
-                "filename": filename,
-                "text": "",
-                "readability": "Blank",
-                "note": "No readable text could be extracted.",
-            }
-
-        return {
-            "filename": filename,
-            "text": extracted[:18000],
-            "readability": "Clear and Readable",
-            "note": "",
-        }
-
-    except Exception:
-        logger.exception("Evidence extraction failed: %s", filename)
-
-        return {
-            "filename": filename,
-            "text": "",
-            "readability": "Corrupted - Not Readable",
-            "note": "The file could not be read.",
-        }
-
-
-def parse_ai_json(response):
-    response = response.strip()
-
-    response = re.sub(
-        r"^```(?:json)?\s*",
-        "",
-        response,
-        flags=re.IGNORECASE
-    )
-
-    response = re.sub(r"\s*```$", "", response)
-
-    try:
-        return json.loads(response)
-    except json.JSONDecodeError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail="Gemini returned an invalid response. Please retry."
-        ) from exc
-
-
-def build_analysis_prompt(controls, evidence):
-    control_data = json.dumps(controls, ensure_ascii=False)
-
-    evidence_data = [
-        {
-            "filename": item["filename"],
-            "readability": item["readability"],
-            "note": item["note"],
-            "content": item["text"][:18000],
-        }
-        for item in evidence
-    ]
-
-    evidence_json = json.dumps(
-        evidence_data,
-        ensure_ascii=False
-    )
-
-    return f"""
-You are an ATSG GRC evidence completeness reviewer.
-
-IMPORTANT: This is NOT a compliance assessment.
-
-Do not determine compliance, effectiveness, pass/fail or audit conclusions.
-Do not decide whether evidence satisfies a control.
-Only check whether evidence is present, its language and its readability.
-
-STRICT EVIDENCE MAPPING RULES:
-
-1. Evaluate each control independently.
-2. Evaluate its Rule Requirement and Operation Requirement separately.
-3. Return separate filenames for Rule and Operation.
-4. Never copy the same filenames into every control.
-5. A filename may be associated with multiple controls ONLY when
-   its actual content contains relevant information for each one.
-6. Do not associate a document merely because its title sounds relevant.
-7. Use document contents, not filenames, to determine relevance.
-8. If a document does not contain information relevant to a requirement,
-   do not associate it with that requirement.
-9. Do not invent filenames or document content.
-10. If relevance is uncertain, do not guess.
-11. A policy or procedure may be evidence of a documented rule.
-12. Do not treat a policy alone as evidence that an operation occurred.
-
-For each uploaded file, independently identify:
-- language: English, Japanese, Chinese, Mixed, Other or N/A
-- readability: one of the allowed readability values
-- summary: a short factual description of the document
-
-For every control return:
-- control: exact control number
-- rule_filenames: only files relevant to the Rule Requirement
-- operation_filenames: only files relevant to the Operation Requirement
-- rule_summary: short factual summary of relevant Rule evidence
-- operation_summary: short factual summary of relevant Operation evidence
-- missing_rule: missing evidence components, or N/A
-- missing_operation: missing evidence components, or N/A
-
-If a requirement has no relevant evidence, return an empty filename list.
-If relevant evidence exists but cannot be read, associate it only when
-the document content or available metadata establishes relevance.
-
-For language and readability, use the file-level analysis below.
-Do not infer that an unreadable image is English.
-
-Return ONLY valid JSON in this structure:
-
-{{
-  "files": [
-    {{
-      "filename": "exact uploaded filename",
-      "language": "English",
-      "readability": "Clear and Readable",
-      "summary": "Factual document description."
-    }}
-  ],
-  "results": [
-    {{
-      "control": "exact control number",
-      "rule_filenames": ["exact filename"],
-      "operation_filenames": [],
-      "rule_summary": "Factual summary or N/A",
-      "operation_summary": "Factual summary or N/A",
-      "missing_rule": "N/A",
-      "missing_operation": "Operational records"
-    }}
-  ]
-}}
-
-CONTROLS:
-{control_data}
-
-UPLOADED FILES:
-{evidence_json}
-"""
-
-
-def allowed_value(value, allowed, default):
-    return value if value in allowed else default
-
-
-def derive_sufficiency(rule_status, operation_status):
-    if "Not Reviewable" in (rule_status, operation_status):
-        return "Not Reviewable"
-
-    if rule_status == "Missing" and operation_status == "Missing":
-        return "Missing"
-
-    if rule_status == "Submitted" and operation_status == "Submitted":
-        return "Submitted"
-
-    return "Partial"
-
-
-def create_review_workbook(controls, evidence, parsed, entity_name):
-    file_lookup = {
-        item["filename"]: item
-        for item in evidence
-    }
-
-    ai_file_data = {}
-
-    for item in parsed.get("files", []):
-        if isinstance(item, dict):
-            filename = clean_text(item.get("filename"))
-            if filename in file_lookup:
-                ai_file_data[filename] = item
-
-    ai_results = {}
-
-    for item in parsed.get("results", []):
-        if isinstance(item, dict):
-            control_id = clean_text(item.get("control"))
-            if control_id:
-                ai_results[control_id] = item
-
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Evidence Completeness Review"
-    sheet.append(OUTPUT_COLUMNS)
-
-    summary_file_rows = []
-
-    for evidence_item in evidence:
-        ai_file = ai_file_data.get(evidence_item["filename"], {})
-
-        language = allowed_value(
-            ai_file.get("language"),
-            LANGUAGE_VALUES,
-            "N/A"
-        )
-
-        readability = evidence_item["readability"]
-
-        # Gemini may identify visual limitations, but cannot override
-        # extraction failures detected by the backend.
-        if readability == "Clear and Readable":
-            readability = allowed_value(
-                ai_file.get("readability"),
-                READABILITY_VALUES,
-                "Clear and Readable"
-            )
-
-        summary_file_rows.append({
-            "filename": evidence_item["filename"],
-            "language": language,
-            "readability": readability,
-            "summary": clean_text(ai_file.get("summary")) or "N/A",
-        })
-
-    for control in controls:
-        item = ai_results.get(control["control"], {})
-
-        rule_files = item.get("rule_filenames", [])
-        operation_files = item.get("operation_filenames", [])
-
-        if not isinstance(rule_files, list):
-            rule_files = []
-
-        if not isinstance(operation_files, list):
-            operation_files = []
-
-        # Only accept exact filenames from uploaded files.
-        rule_files = list(dict.fromkeys(
-            name for name in rule_files
-            if isinstance(name, str) and name in file_lookup
-        ))
-
-        operation_files = list(dict.fromkeys(
-            name for name in operation_files
-            if isinstance(name, str) and name in file_lookup
-        ))
-
-        def get_status(filenames):
-            if not filenames:
-                return "Missing"
-
-            if any(
-                file_lookup[name]["readability"] != "Clear and Readable"
-                for name in filenames
-            ):
-                return "Not Reviewable"
-
-            return "Submitted"
-
-        rule_status = get_status(rule_files)
-        operation_status = get_status(operation_files)
-
-        all_files = list(dict.fromkeys(rule_files + operation_files))
-
-        if not all_files:
-            language = "N/A"
-            readability = "N/A"
-            summary = "No relevant evidence identified."
-        else:
-            file_languages = [
-                next(
-                    (
-                        f["language"] for f in summary_file_rows
-                        if f["filename"] == name
-                    ),
-                    "N/A"
-                )
-                for name in all_files
-            ]
-
-            unique_languages = list(dict.fromkeys(file_languages))
-
-            if len(unique_languages) == 1:
-                language = unique_languages[0]
-            elif all(x == "N/A" for x in unique_languages):
-                language = "N/A"
-            else:
-                language = "Mixed"
-
-            file_readability = [
-                file_lookup[name]["readability"]
-                for name in all_files
-            ]
-
-            if any(x != "Clear and Readable" for x in file_readability):
-                readability = next(
-                    x for x in file_readability
-                    if x != "Clear and Readable"
-                )
-            else:
-                readability = "Clear and Readable"
-
-            summaries = []
-
-            if rule_files:
-                summaries.append(
-                    "Rule: " +
-                    (clean_text(item.get("rule_summary")) or "Evidence submitted.")
-                )
-
-            if operation_files:
-                summaries.append(
-                    "Operation: " +
-                    (clean_text(item.get("operation_summary")) or "Evidence submitted.")
-                )
-
-            summary = " ".join(summaries) or "N/A"
-
-        sufficiency = derive_sufficiency(
-            rule_status,
-            operation_status
-        )
-
-        missing_parts = []
-
-        if rule_status == "Missing":
-            missing_parts.append(
-                "Rule: " +
-                (clean_text(item.get("missing_rule")) or "Rule evidence")
-            )
-
-        if operation_status == "Missing":
-            missing_parts.append(
-                "Operation: " +
-                (clean_text(item.get("missing_operation")) or "Operational evidence")
-            )
-
-        if rule_status == "Not Reviewable":
-            missing_parts.append("Rule evidence requires review.")
-
-        if operation_status == "Not Reviewable":
-            missing_parts.append("Operation evidence requires review.")
-
-        missing = "; ".join(missing_parts) if missing_parts else "N/A"
-
-        sheet.append([
-            control["control"],
-            control["version"],
-            control["rule"],
-            rule_status,
-            control["operation"],
-            operation_status,
-            ", ".join(all_files) if all_files else "None",
-            summary,
-            language,
-            readability,
-            sufficiency,
-            missing,
-        ])
-
-    header_fill = PatternFill("solid", fgColor="17365D")
-
-    for cell in sheet[1]:
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = header_fill
-        cell.alignment = Alignment(
-            horizontal="center",
-            vertical="center",
-            wrap_text=True
-        )
-
-    sheet.freeze_panes = "A2"
-    sheet.auto_filter.ref = sheet.dimensions
-    sheet.row_dimensions[1].height = 38
-
-    widths = [
-        15, 12, 40, 22, 40, 24,
-        40, 55, 18, 28, 20, 40
-    ]
-
-    for index, width in enumerate(widths, start=1):
-        sheet.column_dimensions[get_column_letter(index)].width = width
-
-    for row in sheet.iter_rows(min_row=2):
-        for cell in row:
-            cell.alignment = Alignment(
-                vertical="top",
-                wrap_text=True
-            )
-
-    colors = {
-        "Submitted": "C6EFCE",
-        "Partial": "FFEB9C",
-        "Missing": "FFC7CE",
-        "Not Reviewable": "D9E1F2",
-    }
-
-    for row in range(2, sheet.max_row + 1):
-        cell = sheet.cell(row=row, column=11)
-        cell.fill = PatternFill(
-            "solid",
-            fgColor=colors[cell.value]
-        )
-
-    # Summary sheet
-    summary_sheet = workbook.create_sheet("Summary")
-
-    summary_sheet.append(["Evidence Completeness Summary"])
-    summary_sheet.append(["Sufficiency Level", "Control Count"])
-
-    counts = {value: 0 for value in SUFFICIENCY_VALUES}
-
-    for row in sheet.iter_rows(min_row=2, values_only=True):
-        counts[row[10]] += 1
-
-    for level in SUFFICIENCY_VALUES:
-        summary_sheet.append([level, counts[level]])
-
-    summary_sheet.append([])
-    summary_sheet.append(["Files Requiring Attention"])
-    summary_sheet.append(["Filename", "Language", "Readability", "File Summary"])
-
-    for item in summary_file_rows:
-        if (
-            item["language"] != "English"
-            or item["readability"] != "Clear and Readable"
-        ):
-            summary_sheet.append([
-                item["filename"],
-                item["language"],
-                item["readability"],
-                item["summary"],
-            ])
-
-    for row in [1, 2, 8]:
-        for cell in summary_sheet[row]:
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = header_fill
-
-    summary_sheet.freeze_panes = "A3"
-    summary_sheet.auto_filter.ref = (
-        f"A9:D{max(summary_sheet.max_row, 9)}"
-    )
-
-    for column, width in {
-        "A": 42, "B": 20, "C": 30, "D": 60
-    }.items():
-        summary_sheet.column_dimensions[column].width = width
-
-    for row in summary_sheet.iter_rows():
-        for cell in row:
-            cell.alignment = Alignment(
-                vertical="top",
-                wrap_text=True
-            )
-
-    output = io.BytesIO()
-    workbook.save(output)
-    file_bytes = output.getvalue()
-
-    # Re-open and validate the workbook.
-    check = load_workbook(
-        io.BytesIO(file_bytes),
-        read_only=True,
-        data_only=True
-    )
-
-    expected_sheets = [
-        "Evidence Completeness Review",
-        "Summary"
-    ]
-
-    if check.sheetnames != expected_sheets:
-        check.close()
-        raise HTTPException(
-            status_code=500,
-            detail="Generated workbook has an invalid sheet structure."
-        )
-
-    check_sheet = check["Evidence Completeness Review"]
-
-    if check_sheet.max_row != len(controls) + 1:
-        check.close()
-        raise HTTPException(
-            status_code=500,
-            detail="Generated workbook control count validation failed."
-        )
-
-    for row in check_sheet.iter_rows(min_row=2, values_only=True):
-        if len(row) != len(OUTPUT_COLUMNS) or any(
-            value is None or str(value).strip() == ""
-            for value in row
-        ):
-            check.close()
-            raise HTTPException(
-                status_code=500,
-                detail="Generated workbook contains an empty required cell."
-            )
-
-    check.close()
-
-    safe_entity = re.sub(
-        r"[^A-Za-z0-9_-]+",
-        "_",
-        entity_name
-    ).strip("_") or "Entity"
-
-    filename = (
-        f"{safe_entity}_Evidence_Completeness_Review_"
-        f"{date.today().isoformat()}.xlsx"
-    )
-
-    return file_bytes, filename
-
-
-@router.post("/check")
-async def check_evidence(
-    evaluation_file: UploadFile = File(...),
-    evidence_files: list[UploadFile] = File(...)
+async def read_and_validate_uploads(
+    evaluation_file: UploadFile,
+    evidence_files: list[UploadFile]
 ):
-    if not evaluation_file.filename or not evaluation_file.filename.lower().endswith(".xlsx"):
+    if not evaluation_file:
         raise HTTPException(
             status_code=400,
-            detail="Evaluation file must be an .xlsx workbook."
+            detail="Evaluation workbook is required."
         )
 
-    if not evidence_files:
+    if not evaluation_file.filename.lower().endswith(".xlsx"):
         raise HTTPException(
             status_code=400,
-            detail="Please upload at least one evidence file."
+            detail="Evaluation workbook must be an XLSX file."
         )
 
     if len(evidence_files) > MAX_FILES:
@@ -872,107 +95,1113 @@ async def check_evidence(
             detail=f"Maximum {MAX_FILES} evidence files are allowed."
         )
 
-    evaluation_content = await evaluation_file.read()
+    evaluation_content = await read_upload(evaluation_file)
 
-    if len(evaluation_content) > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=413,
-            detail="Evaluation workbook exceeds the 20 MB limit."
-        )
-
-    controls, entity_name = read_evaluation_workbook(evaluation_content)
-
-    evidence = []
-    total_size = 0
-
-    for uploaded in evidence_files:
-        content = await uploaded.read()
-        total_size += len(content)
-
-        if len(content) > MAX_FILE_SIZE:
-            raise HTTPException(
-                status_code=413,
-                detail=f"{uploaded.filename} exceeds the 20 MB limit."
-            )
-
-        if content:
-            evidence.append(
-                extract_evidence(
-                    safe_filename(uploaded.filename),
-                    content
-                )
-            )
-
-    if total_size > MAX_TOTAL_SIZE:
-        raise HTTPException(
-            status_code=413,
-            detail="Total evidence upload exceeds the 100 MB limit."
-        )
-
-    if not evidence:
+    if not evaluation_content:
         raise HTTPException(
             status_code=400,
-            detail="No usable evidence files were uploaded."
+            detail="Evaluation workbook is empty."
         )
 
-    prompt = build_analysis_prompt(controls, evidence)
+    evidence_data = []
+    total_size = len(evaluation_content)
+
+    for upload in evidence_files:
+        if not upload.filename:
+            continue
+
+        content = await read_upload(upload)
+
+        total_size += len(content)
+
+        if total_size > MAX_TOTAL_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail="Combined upload size exceeds 100 MB."
+            )
+
+        if not content:
+            evidence_data.append({
+                "filename": upload.filename,
+                "content": b"",
+                "text": "",
+                "language": "Unknown",
+                "readability": "Blank",
+                "note": "The uploaded file is empty."
+            })
+            continue
+
+        extension = Path(upload.filename).suffix.lower()
+
+        if extension not in SUPPORTED_EXTENSIONS:
+            evidence_data.append({
+                "filename": upload.filename,
+                "content": content,
+                "text": "",
+                "language": "Unknown",
+                "readability": "Not Reviewable",
+                "note": "Unsupported file format."
+            })
+            continue
+
+        extracted = extract_evidence(
+            upload.filename,
+            content
+        )
+
+        evidence_data.append({
+            "filename": upload.filename,
+            "content": content,
+            **extracted
+        })
+
+    return evaluation_content, evidence_data
+
+
+# ---------------------------------------------------------
+# EVALUATION WORKBOOK READER
+# ---------------------------------------------------------
+
+def read_evaluation_workbook(content: bytes):
+    try:
+        workbook = load_workbook(
+            io.BytesIO(content),
+            data_only=True
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not read evaluation workbook: {str(exc)}"
+        )
+
+    worksheet = workbook.active
+
+    headers = {}
+
+    for row in worksheet.iter_rows(min_row=1, max_row=min(15, worksheet.max_row)):
+        for cell in row:
+            if cell.value is not None:
+                normalized = str(cell.value).strip().lower()
+                headers[normalized] = cell.column
+
+        if any(
+            key in headers
+            for key in ["control no.", "control no", "control number"]
+        ):
+            header_row = row[0].row
+            break
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not find the Control No. header in the evaluation workbook."
+        )
+
+    def find_column(possible_names):
+        for name in possible_names:
+            if name in headers:
+                return headers[name]
+        return None
+
+    control_col = find_column([
+        "control no.",
+        "control no",
+        "control number"
+    ])
+
+    version_col = find_column([
+        "version",
+        "control version"
+    ])
+
+    rule_col = find_column([
+        "rule requirement",
+        "rule requirements"
+    ])
+
+    operation_col = find_column([
+        "operation requirement",
+        "operational requirement",
+        "operation requirements"
+    ])
+
+    if not control_col:
+        raise HTTPException(
+            status_code=400,
+            detail="Control No. column is missing."
+        )
+
+    if not rule_col or not operation_col:
+        raise HTTPException(
+            status_code=400,
+            detail="Rule Requirement or Operation Requirement column is missing."
+        )
+
+    controls = []
+
+    for row_number in range(header_row + 1, worksheet.max_row + 1):
+        control = worksheet.cell(row_number, control_col).value
+
+        rule = worksheet.cell(row_number, rule_col).value
+        operation = worksheet.cell(row_number, operation_col).value
+
+        if control is None:
+            continue
+
+        controls.append({
+            "row_index": len(controls) + 1,
+            "control": str(control),
+            "version": (
+                worksheet.cell(row_number, version_col).value
+                if version_col else None
+            ),
+            "rule": rule,
+            "operation": operation
+        })
+
+    if not controls:
+        raise HTTPException(
+            status_code=400,
+            detail="No control records were found in the evaluation workbook."
+        )
+
+    entity = "Subsidiary"
+
+    for row in worksheet.iter_rows(min_row=1, max_row=min(10, worksheet.max_row)):
+        for cell in row:
+            if cell.value and isinstance(cell.value, str):
+                value = cell.value.strip()
+
+                if "subsidiary" in value.lower():
+                    entity = re.sub(
+                        r"(?i)subsidiary\s*[:\-]?\s*",
+                        "",
+                        value
+                    ).strip() or "Subsidiary"
+                    break
+
+    return controls, entity
+
+
+# ---------------------------------------------------------
+# EVIDENCE TEXT EXTRACTION
+# ---------------------------------------------------------
+
+def extract_pdf(content):
+    reader = PdfReader(io.BytesIO(content))
+    pages = []
+
+    for page in reader.pages:
+        pages.append(page.extract_text() or "")
+
+    return "\n".join(pages)
+
+
+def extract_docx(content):
+    document = Document(io.BytesIO(content))
+
+    paragraphs = [
+        paragraph.text
+        for paragraph in document.paragraphs
+        if paragraph.text.strip()
+    ]
+
+    for table in document.tables:
+        for row in table.rows:
+            paragraphs.append(
+                " | ".join(cell.text for cell in row.cells)
+            )
+
+    return "\n".join(paragraphs)
+
+
+def extract_pptx(content):
+    presentation = Presentation(io.BytesIO(content))
+    parts = []
+
+    for slide in presentation.slides:
+        for shape in slide.shapes:
+            if hasattr(shape, "text") and shape.text.strip():
+                parts.append(shape.text)
+
+            if shape.has_table:
+                for row in shape.table.rows:
+                    parts.append(
+                        " | ".join(cell.text for cell in row.cells)
+                    )
+
+    return "\n".join(parts)
+
+
+def extract_xlsx(content):
+    workbook = load_workbook(
+        io.BytesIO(content),
+        data_only=True
+    )
+
+    parts = []
+
+    for worksheet in workbook.worksheets:
+        parts.append(f"Sheet: {worksheet.title}")
+
+        for row in worksheet.iter_rows(values_only=True):
+            values = [
+                str(value)
+                for value in row
+                if value is not None
+            ]
+
+            if values:
+                parts.append(" | ".join(values))
+
+    return "\n".join(parts)
+
+
+def extract_evidence(filename, content):
+    extension = Path(filename).suffix.lower()
 
     try:
-        logger.info(
-            "Evidence Checker started: %s controls, %s evidence files",
-            len(controls),
-            len(evidence)
-        )
+        if extension in IMAGE_EXTENSIONS:
+            return {
+                "text": "",
+                "language": "Unknown",
+                "readability": "Not Reviewable",
+                "note": (
+                    "Image OCR and visual inspection are not implemented."
+                )
+            }
 
-        response = await generate_gemini_response(prompt)
-        parsed = parse_ai_json(response)
+        if extension == ".pdf":
+            text = extract_pdf(content)
 
-        if not isinstance(parsed, dict):
-            raise ValueError("Invalid Gemini response structure.")
+        elif extension == ".docx":
+            text = extract_docx(content)
 
-        if not isinstance(parsed.get("results"), list):
-            raise ValueError("Gemini did not return control results.")
+        elif extension == ".pptx":
+            text = extract_pptx(content)
 
-        file_bytes, filename = create_review_workbook(
-            controls,
-            evidence,
-            parsed,
-            entity_name
-        )
+        elif extension == ".xlsx":
+            text = extract_xlsx(content)
 
-        logger.info(
-            "Evidence Checker completed successfully: %s",
+        elif extension in [".txt", ".csv", ".log"]:
+            text = content.decode(
+                "utf-8-sig",
+                errors="replace"
+            )
+
+        else:
+            return {
+                "text": "",
+                "language": "Unknown",
+                "readability": "Not Reviewable",
+                "note": "Unsupported file format."
+            }
+
+        if not text.strip():
+            return {
+                "text": "",
+                "language": "Unknown",
+                "readability": "Blank",
+                "note": "No readable text was extracted."
+            }
+
+        return {
+            "text": text[:30000],
+            "language": "Not Yet Determined",
+            "readability": "Text Extracted",
+            "note": ""
+        }
+
+    except Exception as exc:
+        logger.exception(
+            "Evidence extraction failed for %s",
             filename
         )
 
-        encoded_filename = quote(filename)
+        return {
+            "text": "",
+            "language": "Unknown",
+            "readability": "Corrupted - Not Readable",
+            "note": str(exc)
+        }
 
-        return StreamingResponse(
-            io.BytesIO(file_bytes),
-            media_type=(
-                "application/vnd.openxmlformats-officedocument."
-                "spreadsheetml.sheet"
-            ),
-            headers={
-                "Content-Disposition": (
-                    f"attachment; filename=\"{filename}\"; "
-                    f"filename*=UTF-8''{encoded_filename}"
-                ),
-                "Content-Length": str(len(file_bytes)),
-                "Cache-Control": "no-store",
-            }
+
+# ---------------------------------------------------------
+# AI RESPONSE PARSING
+# ---------------------------------------------------------
+
+def parse_ai_json(response):
+    if isinstance(response, dict):
+        return response
+
+    if not isinstance(response, str):
+        raise ValueError("AI response was not text or JSON.")
+
+    cleaned = response.strip()
+
+    cleaned = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        cleaned,
+        flags=re.IGNORECASE
+    )
+
+    cleaned = re.sub(
+        r"\s*```$",
+        "",
+        cleaned
+    )
+
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+
+    if start >= 0 and end > start:
+        return json.loads(cleaned[start:end + 1])
+
+    raise ValueError("Could not parse JSON from AI response.")
+
+
+# ---------------------------------------------------------
+# LANGUAGE INSPECTION
+# ---------------------------------------------------------
+
+def build_language_prompt(evidence_data):
+    evidence_summary = []
+
+    for item in evidence_data:
+        evidence_summary.append({
+            "filename": item["filename"],
+            "readable_text": item["text"][:5000],
+            "readability": item["readability"]
+        })
+
+    return f"""
+You are performing a document language identification task.
+
+Identify the primary language of each uploaded evidence document.
+
+Do not perform a compliance assessment.
+Do not decide whether evidence is sufficient.
+Do not invent document content.
+
+Return ONLY valid JSON in this exact structure:
+
+{{
+  "files": [
+    {{
+      "filename": "exact uploaded filename",
+      "language": "English / Hindi / Japanese / etc.",
+      "is_non_english": true,
+      "confidence": "High / Medium / Low"
+    }}
+  ]
+}}
+
+Rules:
+- Use only the exact filenames supplied.
+- If the file is unreadable, blank, or an image without OCR, use "Unknown".
+- If multiple languages are present, identify the primary language and mention other languages in the language field.
+- English-only content should have is_non_english=false.
+- Unknown language should have is_non_english=false.
+
+Documents:
+{json.dumps(evidence_summary, ensure_ascii=False)}
+"""
+
+
+def inspect_languages(evidence_data):
+    files = []
+
+    readable_items = [
+        item for item in evidence_data
+        if item["text"].strip()
+    ]
+
+    ai_files = {}
+
+    if readable_items:
+        prompt = build_language_prompt(readable_items)
+
+        try:
+            response = generate_gemini_response(prompt)
+            result = parse_ai_json(response)
+
+            for item in result.get("files", []):
+                filename = item.get("filename")
+
+                if filename:
+                    ai_files[filename] = item
+
+        except Exception:
+            logger.exception("Language inspection failed.")
+
+    for item in evidence_data:
+        detected = ai_files.get(item["filename"], {})
+
+        if item["readability"] in [
+            "Blank",
+            "Not Reviewable",
+            "Corrupted - Not Readable"
+        ]:
+            language = "Unknown"
+            non_english = False
+            confidence = "Low"
+        else:
+            language = detected.get(
+                "language",
+                "Unknown"
+            )
+
+            non_english = bool(
+                detected.get("is_non_english", False)
+            )
+
+            confidence = detected.get(
+                "confidence",
+                "Low"
+            )
+
+        files.append({
+            "filename": item["filename"],
+            "language": language,
+            "is_non_english": non_english,
+            "confidence": confidence,
+            "readability": item["readability"]
+        })
+
+    return files
+
+
+@router.post("/inspect")
+async def inspect_evidence_languages(
+    evaluation_file: UploadFile = File(...),
+    evidence_files: list[UploadFile] = File(default=[])
+):
+    """
+    Stage 1:
+    Inspect evidence languages before the completeness review.
+    """
+
+    await read_upload(evaluation_file)
+
+    if len(evidence_files) > MAX_FILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Maximum {MAX_FILES} evidence files are allowed."
         )
 
-    except HTTPException:
-        raise
+    evidence_data = []
+    total_size = 0
+
+    for upload in evidence_files:
+        if not upload.filename:
+            continue
+
+        content = await read_upload(upload)
+        total_size += len(content)
+
+        if total_size > MAX_TOTAL_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail="Evidence upload exceeds the 100 MB limit."
+            )
+
+        extension = Path(upload.filename).suffix.lower()
+
+        if extension not in SUPPORTED_EXTENSIONS:
+            evidence_data.append({
+                "filename": upload.filename,
+                "text": "",
+                "readability": "Not Reviewable"
+            })
+            continue
+
+        extracted = extract_evidence(
+            upload.filename,
+            content
+        )
+
+        evidence_data.append({
+            "filename": upload.filename,
+            "text": extracted["text"],
+            "readability": extracted["readability"]
+        })
+
+    language_results = inspect_languages(evidence_data)
+
+    non_english_files = [
+        item for item in language_results
+        if item["is_non_english"]
+    ]
+
+    return JSONResponse({
+        "success": True,
+        "files": language_results,
+        "non_english_detected": len(non_english_files) > 0,
+        "non_english_files": non_english_files,
+        "message": (
+            "Non-English evidence detected."
+            if non_english_files
+            else "No non-English evidence was identified."
+        )
+    })
+
+
+# ---------------------------------------------------------
+# MODULE 01 COMPLETENESS ANALYSIS
+# ---------------------------------------------------------
+
+def build_analysis_prompt(
+    controls,
+    evidence_data,
+    translation_choice
+):
+    evidence_payload = []
+
+    for item in evidence_data:
+        evidence_payload.append({
+            "filename": item["filename"],
+            "text": item["text"][:30000],
+            "readability": item["readability"],
+            "note": item["note"]
+        })
+
+    translation_instruction = (
+        "You may translate non-English evidence internally into English "
+        "for understanding and summarization. Preserve the original "
+        "language in the Language field. Do not invent missing content."
+        if translation_choice == "yes"
+        else
+        "Do not translate the evidence. Analyze the original-language "
+        "content where possible. Preserve the original language in "
+        "the Language field."
+    )
+
+    return f"""
+You are an Evidence Completeness Reviewer.
+
+Your task is ONLY to assess the presence, language, text extractability,
+readability based on extracted text, and completeness of submitted evidence.
+
+You are NOT performing a compliance assessment.
+
+Do not decide whether a control is compliant.
+Do not certify that a requirement is fulfilled.
+Do not invent evidence, filenames, references, or document content.
+
+TRANSLATION INSTRUCTION:
+{translation_instruction}
+
+For every control:
+- Preserve the supplied Control No. exactly.
+- Identify evidence relevant to the Rule Requirement.
+- Identify evidence relevant to the Operation Requirement.
+- Evaluate Rule and Operation evidence separately.
+- Use only exact uploaded filenames.
+- Summarize what the submitted evidence appears to contain.
+- Identify missing evidence or information.
+- Do not treat a filename alone as proof of evidence content.
+
+Allowed evidence statuses:
+- Submitted
+- Missing
+- Not Reviewable
+
+Allowed sufficiency levels:
+- Submitted
+- Partial
+- Missing
+- Not Reviewable
+
+Readability:
+- Text Extracted
+- Blank
+- Corrupted - Not Readable
+- Not Reviewable
+
+If a document is an image and OCR is unavailable, mark its readability
+as Not Reviewable. Do not assume its contents.
+
+Return ONLY valid JSON using this structure:
+
+{{
+  "files": [
+    {{
+      "filename": "exact uploaded filename",
+      "language": "English / Hindi / etc.",
+      "readability": "Text Extracted"
+    }}
+  ],
+  "results": [
+    {{
+      "row_index": 1,
+      "control": "exact Control No.",
+      "rule_files": ["exact filename"],
+      "operation_files": ["exact filename"],
+      "evidence_summary": "Factual summary of submitted evidence.",
+      "rule_status": "Submitted",
+      "operation_status": "Missing",
+      "sufficiency": "Partial",
+      "missing_evidence": "Describe missing evidence."
+    }}
+  ]
+}}
+
+All controls must appear in results.
+If no evidence supports a requirement, use Missing.
+If relevant evidence exists but cannot be reviewed, use Not Reviewable.
+Do not include filenames that were not uploaded.
+
+CONTROLS:
+{json.dumps(controls, ensure_ascii=False, default=str)}
+
+UPLOADED EVIDENCE:
+{json.dumps(evidence_payload, ensure_ascii=False)}
+"""
+
+
+def normalize_filename_list(value, valid_filenames):
+    if not isinstance(value, list):
+        return []
+
+    return [
+        filename
+        for filename in value
+        if isinstance(filename, str)
+        and filename in valid_filenames
+    ]
+
+
+def normalize_status(value, allowed, default):
+    if value in allowed:
+        return value
+    return default
+
+
+def normalize_ai_results(ai_result, controls, evidence_data):
+    valid_filenames = {
+        item["filename"]
+        for item in evidence_data
+    }
+
+    returned = ai_result.get("results", [])
+
+    by_row = {}
+    by_control = {}
+
+    for result in returned:
+        if not isinstance(result, dict):
+            continue
+
+        row_index = result.get("row_index")
+
+        if row_index is not None:
+            by_row[str(row_index)] = result
+
+        control = result.get("control")
+
+        if control is not None:
+            by_control.setdefault(str(control), []).append(result)
+
+    normalized = []
+
+    for control in controls:
+        result = by_row.get(str(control["row_index"]))
+
+        if result is None:
+            matches = by_control.get(control["control"], [])
+            if matches:
+                result = matches.pop(0)
+
+        if result is None:
+            result = {}
+
+        rule_files = normalize_filename_list(
+            result.get("rule_files", []),
+            valid_filenames
+        )
+
+        operation_files = normalize_filename_list(
+            result.get("operation_files", []),
+            valid_filenames
+        )
+
+        rule_status = normalize_status(
+            result.get("rule_status"),
+            ["Submitted", "Missing", "Not Reviewable"],
+            "Missing"
+        )
+
+        operation_status = normalize_status(
+            result.get("operation_status"),
+            ["Submitted", "Missing", "Not Reviewable"],
+            "Missing"
+        )
+
+        sufficiency = normalize_status(
+            result.get("sufficiency"),
+            ["Submitted", "Partial", "Missing", "Not Reviewable"],
+            "Missing"
+        )
+
+        # Do not allow an AI result to mark evidence as submitted
+        # when it has not identified an uploaded filename.
+        if not rule_files and rule_status == "Submitted":
+            rule_status = "Missing"
+
+        if not operation_files and operation_status == "Submitted":
+            operation_status = "Missing"
+
+        normalized.append({
+            **control,
+            "rule_files": rule_files,
+            "operation_files": operation_files,
+            "evidence_summary": str(
+                result.get("evidence_summary", "")
+            ),
+            "rule_status": rule_status,
+            "operation_status": operation_status,
+            "sufficiency": sufficiency,
+            "missing_evidence": str(
+                result.get("missing_evidence", "")
+            )
+        })
+
+    return normalized
+
+
+# ---------------------------------------------------------
+# EXCEL REPORT GENERATION
+# ---------------------------------------------------------
+
+def create_review_workbook(
+    controls,
+    normalized_results,
+    evidence_data,
+    language_results
+):
+    workbook = Workbook()
+
+    worksheet = workbook.active
+    worksheet.title = "Evidence Completeness Review"
+
+    summary_sheet = workbook.create_sheet("Summary")
+
+    worksheet.append(OUTPUT_COLUMNS)
+
+    evidence_by_name = {
+        item["filename"]: item
+        for item in evidence_data
+    }
+
+    language_by_name = {
+        item["filename"]: item
+        for item in language_results
+    }
+
+    for result in normalized_results:
+        filenames = list(dict.fromkeys(
+            result["rule_files"] + result["operation_files"]
+        ))
+
+        submitted_files = "; ".join(filenames)
+
+        related_items = [
+            evidence_by_name[name]
+            for name in filenames
+            if name in evidence_by_name
+        ]
+
+        related_languages = [
+            language_by_name.get(name, {}).get(
+                "language",
+                "Unknown"
+            )
+            for name in filenames
+        ]
+
+        languages = "; ".join(
+            dict.fromkeys(related_languages)
+        ) if related_languages else "N/A"
+
+        readability_values = [
+            item["readability"]
+            for item in related_items
+        ]
+
+        if not related_items:
+            readability = "N/A"
+        elif "Not Reviewable" in readability_values:
+            readability = "Not Reviewable"
+        elif "Corrupted - Not Readable" in readability_values:
+            readability = "Corrupted - Not Readable"
+        elif "Blank" in readability_values:
+            readability = "Blank"
+        else:
+            readability = "Text Extracted"
+
+        missing = result["missing_evidence"]
+
+        if not missing and (
+            result["rule_status"] == "Missing"
+            or result["operation_status"] == "Missing"
+        ):
+            missing = "Evidence not identified for one or more requirements."
+
+        worksheet.append([
+            result["control"],
+            result["version"] if result["version"] is not None else "",
+            result["rule"] if result["rule"] is not None else "",
+            result["rule_status"],
+            result["operation"] if result["operation"] is not None else "",
+            result["operation_status"],
+            submitted_files,
+            result["evidence_summary"],
+            languages,
+            readability,
+            result["sufficiency"],
+            missing
+        ])
+
+    # Summary sheet
+    summary_sheet.append(["Evidence Completeness Review Summary"])
+    summary_sheet.append(["Generated Date", str(date.today())])
+    summary_sheet.append(["Total Controls", len(normalized_results)])
+
+    summary_sheet.append([
+        "Controls with Rule Evidence",
+        sum(
+            1 for item in normalized_results
+            if item["rule_status"] == "Submitted"
+        )
+    ])
+
+    summary_sheet.append([
+        "Controls with Operation Evidence",
+        sum(
+            1 for item in normalized_results
+            if item["operation_status"] == "Submitted"
+        )
+    ])
+
+    summary_sheet.append([
+        "Controls with Missing Evidence",
+        sum(
+            1 for item in normalized_results
+            if item["rule_status"] == "Missing"
+            or item["operation_status"] == "Missing"
+        )
+    ])
+
+    summary_sheet.append([
+        "Controls Requiring Review",
+        sum(
+            1 for item in normalized_results
+            if item["rule_status"] == "Not Reviewable"
+            or item["operation_status"] == "Not Reviewable"
+        )
+    ])
+
+    summary_sheet.append([])
+    summary_sheet.append(["Uploaded Evidence Files"])
+    summary_sheet.append([
+        "Filename",
+        "Language",
+        "Readability"
+    ])
+
+    for item in evidence_data:
+        language = language_by_name.get(
+            item["filename"],
+            {}
+        ).get("language", "Unknown")
+
+        summary_sheet.append([
+            item["filename"],
+            language,
+            item["readability"]
+        ])
+
+    # Formatting
+    header_fill = PatternFill(
+        fill_type="solid",
+        fgColor="17365D"
+    )
+
+    header_font = Font(
+        bold=True,
+        color="FFFFFF"
+    )
+
+    thin_border = Border(
+        bottom=Side(
+            style="thin",
+            color="D9E2F3"
+        )
+    )
+
+    for sheet in [worksheet, summary_sheet]:
+        sheet.freeze_panes = "A2"
+
+        for row in sheet.iter_rows():
+            for cell in row:
+                cell.alignment = Alignment(
+                    vertical="top",
+                    wrap_text=True
+                )
+                cell.border = thin_border
+
+        for cell in sheet[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+
+    for cell in summary_sheet[9]:
+        cell.fill = header_fill
+        cell.font = header_font
+
+    widths = [
+        16, 12, 40, 22, 40, 25,
+        35, 50, 22, 25, 20, 45
+    ]
+
+    for index, width in enumerate(widths, start=1):
+        worksheet.column_dimensions[
+            get_column_letter(index)
+        ].width = width
+
+    for column in range(1, 4):
+        summary_sheet.column_dimensions[
+            get_column_letter(column)
+        ].width = 38
+
+    output = io.BytesIO()
+    workbook.save(output)
+    output.seek(0)
+
+    return output
+
+
+# ---------------------------------------------------------
+# FINAL REPORT ENDPOINT
+# ---------------------------------------------------------
+
+@router.post("/check")
+async def check_evidence_completeness(
+    evaluation_file: UploadFile = File(...),
+    evidence_files: list[UploadFile] = File(default=[]),
+    all_evidence_uploaded: bool = Form(False),
+    translation_choice: str = Form("not_required")
+):
+    """
+    Stage 2:
+    Generate the Evidence Completeness Review workbook.
+    """
+
+    if not all_evidence_uploaded:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Please confirm that all available evidence "
+                "has been uploaded before processing."
+            )
+        )
+
+    if translation_choice not in [
+        "yes",
+        "no",
+        "not_required"
+    ]:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid translation choice."
+        )
+
+    evaluation_content, evidence_data = (
+        await read_and_validate_uploads(
+            evaluation_file,
+            evidence_files
+        )
+    )
+
+    controls, entity = read_evaluation_workbook(
+        evaluation_content
+    )
+
+    language_results = inspect_languages(evidence_data)
+
+    non_english_detected = any(
+        item["is_non_english"]
+        for item in language_results
+    )
+
+    if non_english_detected and translation_choice == "not_required":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Non-English evidence was detected. "
+                "Please select whether translation should be used."
+            )
+        )
+
+    prompt = build_analysis_prompt(
+        controls,
+        evidence_data,
+        translation_choice
+    )
+
+    try:
+        response = generate_gemini_response(prompt)
+        ai_result = parse_ai_json(response)
 
     except Exception as exc:
-        logger.exception("Evidence Checker failed")
+        logger.exception("Evidence completeness analysis failed.")
 
         raise HTTPException(
             status_code=502,
             detail=(
-                "Evidence analysis failed. Check the Render logs "
-                "for details and try again."
+                "AI evidence analysis failed. "
+                "Please retry. "
+                f"Reason: {str(exc)}"
             )
-        ) from exc
+        )
+
+    normalized_results = normalize_ai_results(
+        ai_result,
+        controls,
+        evidence_data
+    )
+
+    output = create_review_workbook(
+        controls,
+        normalized_results,
+        evidence_data,
+        language_results
+    )
+
+    safe_entity = re.sub(
+        r"[^A-Za-z0-9_-]+",
+        "_",
+        entity
+    ).strip("_") or "Subsidiary"
+
+    filename = (
+        f"{safe_entity}_Evidence_Completeness_Review_"
+        f"{date.today().isoformat()}.xlsx"
+    )
+
+    return StreamingResponse(
+        output,
+        media_type=(
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        ),
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{filename}"'
+            )
+        }
+    )
