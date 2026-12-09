@@ -15,32 +15,37 @@ MAX_RETRIES = 3
 
 def get_ai_config():
     """
-    Read provider configuration from environment variables.
-    Supports Gemini, Groq and OpenRouter.
+    Load the currently selected provider and model from Neon.
+    API keys remain in backend environment variables.
     """
 
-    provider = os.getenv("AI_PROVIDER", "gemini").strip().lower()
+    try:
+        # Lazy imports prevent circular imports.
+        from database import SessionLocal
+        from ai_config import get_or_create_setting
 
-    # Generic settings take priority.
-    api_key = os.getenv("AI_API_KEY", "").strip()
-    model = os.getenv("AI_MODEL", "").strip()
+        with SessionLocal() as db:
+            setting = get_or_create_setting(db)
+            provider = setting.provider.strip().lower()
+            model = setting.model.strip()
 
-    # Backward compatibility with existing Gemini settings.
+    except Exception as exc:
+        logger.exception("Could not load saved AI configuration")
+        raise RuntimeError(
+            "Could not load AI configuration from the database."
+        ) from exc
+
     if provider == "gemini":
-        api_key = api_key or os.getenv("GEMINI_API_KEY", "").strip()
-        model = model or os.getenv(
-            "GEMINI_MODEL", "gemini-3.8-flash"
+        api_key = (
+            os.getenv("GEMINI_API_KEY", "").strip()
+            or os.getenv("AI_API_KEY", "").strip()
         )
 
     elif provider == "groq":
-        api_key = api_key or os.getenv("GROQ_API_KEY", "").strip()
-        model = model or os.getenv("GROQ_MODEL", "").strip()
-
-    elif provider == "openrouter":
-        api_key = api_key or os.getenv(
-            "OPENROUTER_API_KEY", ""
-        ).strip()
-        model = model or os.getenv("OPENROUTER_MODEL", "").strip()
+        api_key = (
+            os.getenv("GROQ_API_KEY", "").strip()
+            or os.getenv("AI_API_KEY", "").strip()
+        )
 
     else:
         raise ValueError(
@@ -69,23 +74,16 @@ async def call_gemini(api_key, model, prompt):
             contents=prompt
         )
 
-    return response.text
+    if not response.text:
+        raise RuntimeError("Gemini returned an empty response.")
+
+    return response.text.strip()
 
 
-async def call_openai_compatible(provider, api_key, model, prompt):
-
-    if provider == "groq":
-        base_url = "https://api.groq.com/openai/v1"
-
-    elif provider == "openrouter":
-        base_url = "https://openrouter.ai/api/v1"
-
-    else:
-        raise ValueError("Invalid OpenAI-compatible provider")
-
+async def call_groq(api_key, model, prompt):
     client = AsyncOpenAI(
         api_key=api_key,
-        base_url=base_url,
+        base_url="https://api.groq.com/openai/v1",
         timeout=120.0,
         max_retries=0
     )
@@ -105,9 +103,7 @@ async def call_openai_compatible(provider, api_key, model, prompt):
         content = response.choices[0].message.content
 
         if not content or not content.strip():
-            raise RuntimeError(
-                f"{provider} returned an empty response"
-            )
+            raise RuntimeError("Groq returned an empty response.")
 
         return content.strip()
 
@@ -118,10 +114,11 @@ async def call_openai_compatible(provider, api_key, model, prompt):
 async def generate_ai_response(prompt):
     """
     Provider-independent AI response function.
+    Uses the provider and model currently saved in Neon.
     """
 
     if not prompt or not prompt.strip():
-        raise ValueError("Prompt cannot be empty")
+        raise ValueError("Prompt cannot be empty.")
 
     provider, api_key, model = get_ai_config()
 
@@ -136,30 +133,40 @@ async def generate_ai_response(prompt):
 
             if provider == "gemini":
                 response_text = await call_gemini(
-                    api_key, model, prompt.strip()
+                    api_key,
+                    model,
+                    prompt.strip()
+                )
+
+            elif provider == "groq":
+                response_text = await call_groq(
+                    api_key,
+                    model,
+                    prompt.strip()
                 )
 
             else:
-                response_text = await call_openai_compatible(
-                    provider, api_key, model, prompt.strip()
+                raise ValueError(
+                    f"Unsupported AI provider: {provider}"
                 )
 
-            if not response_text or not response_text.strip():
-                raise RuntimeError("AI returned an empty response")
+            if not response_text:
+                raise RuntimeError("AI returned an empty response.")
 
             logger.info(
-                "AI request completed | provider=%s",
-                provider
+                "AI request completed | provider=%s | model=%s",
+                provider,
+                model
             )
 
-            return response_text.strip()
+            return response_text
 
         except errors.ServerError as exc:
             if exc.code == 503 and attempt < MAX_RETRIES - 1:
                 delay = 2 ** (attempt + 1)
 
                 logger.warning(
-                    "Gemini temporarily unavailable. Retrying in %s seconds",
+                    "Gemini temporarily unavailable. Retrying in %s seconds.",
                     delay
                 )
 
@@ -167,12 +174,12 @@ async def generate_ai_response(prompt):
                 continue
 
             logger.exception("Gemini API request failed")
+
             raise RuntimeError(
                 f"Gemini request failed: {type(exc).__name__}"
             ) from exc
 
         except APIStatusError as exc:
-            # Do not retry quota or rate-limit errors.
             logger.error(
                 "%s API returned HTTP %s",
                 provider,
@@ -186,16 +193,18 @@ async def generate_ai_response(prompt):
         except APIConnectionError as exc:
             if attempt < MAX_RETRIES - 1:
                 delay = 2 ** (attempt + 1)
+
                 logger.warning(
-                    "%s connection failed. Retrying in %s seconds",
+                    "%s connection failed. Retrying in %s seconds.",
                     provider,
                     delay
                 )
+
                 await asyncio.sleep(delay)
                 continue
 
             raise RuntimeError(
-                f"{provider} connection failed"
+                f"{provider} connection failed."
             ) from exc
 
         except Exception as exc:
@@ -209,7 +218,6 @@ async def generate_ai_response(prompt):
             ) from exc
 
 
-# Backward-compatible function:
-# Existing modules can continue importing this function.
+# Backward compatibility for existing modules.
 async def generate_gemini_response(prompt):
     return await generate_ai_response(prompt)

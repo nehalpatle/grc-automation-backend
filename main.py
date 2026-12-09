@@ -1,5 +1,11 @@
+
 from dotenv import load_dotenv
+
+# Load environment variables first
 load_dotenv()
+
+import logging
+
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -7,9 +13,23 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 from database import get_db
-from gemini_service import generate_gemini_response
-from evidence_checker import router as evidence_router
+from gemini_service import generate_gemini_response, get_ai_config
 
+from evidence_checker import router as evidence_router
+from ai_config import router as ai_config_router
+
+
+# --------------------------------------------------
+# LOGGING
+# --------------------------------------------------
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------
+# APPLICATION
+# --------------------------------------------------
 
 app = FastAPI(
     title="GRC Automation Platform",
@@ -17,8 +37,13 @@ app = FastAPI(
     version="1.0.0"
 )
 
+print("GRC MAIN.PY LOADED")
+print("DOCS URL:", app.docs_url)
 
-# CORS configuration
+# --------------------------------------------------
+# CORS
+# --------------------------------------------------
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -28,13 +53,28 @@ app.add_middleware(
 )
 
 
-# Register Module 1: Evidence Checker
+# --------------------------------------------------
+# REGISTER ROUTERS
+# --------------------------------------------------
+
+# Module 1: Evidence Checker
 app.include_router(evidence_router)
 
+# AI Configuration
+app.include_router(ai_config_router)
+
+
+# --------------------------------------------------
+# REQUEST MODELS
+# --------------------------------------------------
 
 class AITestRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=5000)
 
+
+# --------------------------------------------------
+# HOME
+# --------------------------------------------------
 
 @app.get("/")
 def home():
@@ -45,6 +85,10 @@ def home():
     }
 
 
+# --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
+
 @app.get("/health")
 def health():
     return {
@@ -52,6 +96,10 @@ def health():
         "application": "GRC Automation"
     }
 
+
+# --------------------------------------------------
+# DATABASE CHECK
+# --------------------------------------------------
 
 @app.get("/db-check")
 def database_check(db: Session = Depends(get_db)):
@@ -65,11 +113,17 @@ def database_check(db: Session = Depends(get_db)):
         }
 
     except Exception:
+        logger.exception("Database connection failed")
+
         raise HTTPException(
             status_code=503,
             detail="Database connection failed."
         )
 
+
+# --------------------------------------------------
+# API INFORMATION
+# --------------------------------------------------
 
 @app.get("/api/v1")
 def api_info():
@@ -83,19 +137,49 @@ def api_info():
             "Re-Evaluation Engine"
         ],
         "implemented_modules": [
-            "Evidence Checker"
+            "Evidence Checker",
+            "AI Configuration"
         ]
     }
 
+
+# --------------------------------------------------
+# AI PROVIDER INFORMATION
+# --------------------------------------------------
+
+@app.get("/ai-provider")
+def ai_provider_info():
+    try:
+        provider, _, model = get_ai_config()
+
+        return {
+            "status": "success",
+            "provider": provider,
+            "model": model
+        }
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc)
+        )
+
+
+# --------------------------------------------------
+# AI CONNECTION TEST
+# --------------------------------------------------
 
 @app.post("/ai-test")
 async def ai_test(request: AITestRequest):
     try:
         answer = await generate_gemini_response(request.prompt)
 
+        provider, _, model = get_ai_config()
+
         return {
             "status": "success",
-            "model": "Gemini",
+            "provider": provider,
+            "model": model,
             "response": answer
         }
 
@@ -105,11 +189,25 @@ async def ai_test(request: AITestRequest):
             detail=str(exc)
         )
 
-    except RuntimeError:
+    except RuntimeError as exc:
+        logger.exception("AI provider request failed")
+
         raise HTTPException(
             status_code=502,
-            detail=(
-                "Gemini request failed. Check the API key, "
-                "model availability and usage limits."
-            )
+            detail=str(exc)
         )
+
+    except Exception:
+        logger.exception("Unexpected AI test error")
+
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected AI service error occurred."
+        )
+print("\n========== REGISTERED ROUTES ==========")
+for route in app.routes:
+    print(
+        getattr(route, "path", "No path"),
+        getattr(route, "methods", "")
+    )
+print("=======================================")
