@@ -1,4 +1,5 @@
-
+from dotenv import load_dotenv
+load_dotenv()
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -7,6 +8,7 @@ from sqlalchemy import text
 
 from database import get_db
 from gemini_service import generate_gemini_response
+from evidence_checker import router as evidence_router
 
 
 app = FastAPI(
@@ -16,6 +18,7 @@ app = FastAPI(
 )
 
 
+# CORS configuration
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -23,6 +26,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# Register Module 1: Evidence Checker
+app.include_router(evidence_router)
 
 
 class AITestRequest(BaseModel):
@@ -50,11 +57,13 @@ def health():
 def database_check(db: Session = Depends(get_db)):
     try:
         db.execute(text("SELECT 1"))
+
         return {
             "status": "success",
             "database": "connected",
             "message": "Neon PostgreSQL connection successful"
         }
+
     except Exception:
         raise HTTPException(
             status_code=503,
@@ -72,6 +81,9 @@ def api_info():
             "Compliance Evaluation Engine",
             "Approved Assessment Write-Back Engine",
             "Re-Evaluation Engine"
+        ],
+        "implemented_modules": [
+            "Evidence Checker"
         ]
     }
 
@@ -88,10 +100,16 @@ async def ai_test(request: AITestRequest):
         }
 
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc)
+        )
 
     except RuntimeError:
         raise HTTPException(
             status_code=502,
-            detail="Gemini request failed. Check the API key, model availability and usage limits."
+            detail=(
+                "Gemini request failed. Check the API key, "
+                "model availability and usage limits."
+            )
         )
