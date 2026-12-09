@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import logging
-
+from compliance_evaluator import router as compliance_router
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -59,6 +59,7 @@ app.add_middleware(
 
 # Module 1: Evidence Checker
 app.include_router(evidence_router)
+app.include_router(compliance_router)
 
 # AI Configuration
 app.include_router(ai_config_router)
