@@ -4,3 +4,4 @@ uvicorn[standard]
 python-dotenv
 sqlalchemy
 psycopg[binary]
+google-genai
