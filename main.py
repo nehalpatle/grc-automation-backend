@@ -1,16 +1,20 @@
 
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 from database import get_db
+from gemini_service import generate_gemini_response
+
 
 app = FastAPI(
     title="GRC Automation Platform",
     description="Governance, Risk and Compliance Automation API",
     version="1.0.0"
 )
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -19,6 +23,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class AITestRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=5000)
 
 
 @app.get("/")
@@ -48,11 +56,10 @@ def database_check(db: Session = Depends(get_db)):
             "message": "Neon PostgreSQL connection successful"
         }
     except Exception:
-        return {
-            "status": "error",
-            "database": "connection_failed",
-            "message": "Database connection could not be established"
-        }
+        raise HTTPException(
+            status_code=503,
+            detail="Database connection failed."
+        )
 
 
 @app.get("/api/v1")
@@ -61,10 +68,30 @@ def api_info():
         "name": "GRC Automation API",
         "version": "1.0.0",
         "modules": [
-            "Risk Management",
-            "Compliance Management",
-            "Audit Management",
-            "Policy Management",
-            "Vendor Risk Management"
+            "Evidence Checker",
+            "Compliance Evaluation Engine",
+            "Approved Assessment Write-Back Engine",
+            "Re-Evaluation Engine"
         ]
     }
+
+
+@app.post("/ai-test")
+async def ai_test(request: AITestRequest):
+    try:
+        answer = await generate_gemini_response(request.prompt)
+
+        return {
+            "status": "success",
+            "model": "Gemini",
+            "response": answer
+        }
+
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    except RuntimeError:
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini request failed. Check the API key, model availability and usage limits."
+        )
