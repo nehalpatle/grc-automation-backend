@@ -5,3 +5,9 @@ python-dotenv
 sqlalchemy
 psycopg[binary]
 google-genai
+python-multipart
+openpyxl
+pypdf
+python-docx
+python-pptx
+Pillow
