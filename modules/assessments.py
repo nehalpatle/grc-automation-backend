@@ -144,6 +144,37 @@ def update_assessment(assessment_id: int, request: AssessmentUpdate, db: Session
     if not is_platform_admin(current_user) and not roles.intersection({"grc_manager", "grc_analyst"}):
         raise HTTPException(403, "You cannot update this assessment.")
     changes = request.model_dump(exclude_unset=True)
+
+    # Framework selection is sourced from Framework Modules. Validate the selected
+    # version before changing the assessment's framework scope.
+    if "framework_version_id" in changes and changes["framework_version_id"] is not None:
+        version = db.query(FrameworkVersion).filter(
+            FrameworkVersion.id == changes["framework_version_id"],
+            FrameworkVersion.is_active.is_(True),
+        ).first()
+        if not version:
+            raise HTTPException(400, "Select an active framework version from Framework Modules.")
+
+    next_subsidiary_id = changes.get("subsidiary_id", item.subsidiary_id)
+    if next_subsidiary_id:
+        subsidiary = db.query(Subsidiary).filter(
+            Subsidiary.id == next_subsidiary_id,
+            Subsidiary.organization_id == item.organization_id,
+        ).first()
+        if not subsidiary:
+            raise HTTPException(400, "The selected subsidiary does not belong to this organization.")
+        # A subsidiary's region is authoritative for subsidiary assessments.
+        if "region_id" not in changes or changes.get("region_id") is None:
+            changes["region_id"] = subsidiary.region_id
+
+    if changes.get("region_id"):
+        region = db.query(OrganizationRegion).filter(
+            OrganizationRegion.id == changes["region_id"],
+            OrganizationRegion.organization_id == item.organization_id,
+        ).first()
+        if not region:
+            raise HTTPException(400, "The selected region does not belong to this organization.")
+
     for field, value in changes.items():
         setattr(item, field, value.strip() if field == "assessment_name" and isinstance(value, str) else value)
     item.updated_at = datetime.now(timezone.utc)

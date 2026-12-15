@@ -24,3 +24,6 @@ from models.control_recommendation import ControlRecommendation
 from models.subsidiary_assignment import SubsidiaryUserAssignment, SubsidiaryAssignmentAudit
 
 from models.meeting import Meeting, MeetingActionItem
+
+from models.assessment_workflow import AssessmentWorkflow
+from models.assessment_evidence_file import AssessmentEvidenceFile
