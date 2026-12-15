@@ -49,6 +49,7 @@ class AssessmentUpdate(BaseModel):
 
     subsidiary_id: int | None = Field(default=None, gt=0)
     region_id: int | None = Field(default=None, gt=0)
+    framework_version_id: int | None = Field(default=None, gt=0)
 
     period_start_date: date | None = None
     period_end_date: date | None = None
