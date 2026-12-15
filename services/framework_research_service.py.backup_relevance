@@ -1,0 +1,342 @@
+﻿import asyncio
+import ipaddress
+import logging
+import socket
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
+from urllib.parse import urlencode, urlparse
+from urllib.request import (
+    HTTPRedirectHandler,
+    Request,
+    build_opener,
+)
+
+from evidence_checker import extract_evidence
+
+logger = logging.getLogger(__name__)
+
+MAX_DOWNLOAD_SIZE = 8 * 1024 * 1024
+MAX_TEXT_LENGTH = 30000
+MAX_RESULTS = 5
+MAX_RETRIEVALS = 3
+
+USER_AGENT = "Mozilla/5.0 VIGILANT-FrameworkResearch/1.0"
+
+OFFICIAL_DOMAINS = {
+    "nist.gov",
+    "csrc.nist.gov",
+    "nvlpubs.nist.gov",
+    "iso.org",
+    "www.iso.org",
+    "iec.ch",
+    "www.iec.ch",
+    "ietf.org",
+    "www.ietf.org",
+    "cisecurity.org",
+    "www.cisecurity.org",
+    "pcisecuritystandards.org",
+    "www.pcisecuritystandards.org",
+}
+
+
+def validate_public_url(url):
+    parsed = urlparse(url)
+
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Only valid public HTTP/HTTPS URLs are allowed.")
+
+    if parsed.username or parsed.password:
+        raise ValueError("URLs containing credentials are not allowed.")
+
+    addresses = socket.getaddrinfo(
+        parsed.hostname, None, type=socket.SOCK_STREAM
+    )
+
+    for address in addresses:
+        ip = ipaddress.ip_address(address[4][0])
+        if not ip.is_global:
+            raise ValueError("Non-public network address blocked.")
+
+    return url
+
+
+class SafeRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_public_url(newurl)
+        return super().redirect_request(
+            req, fp, code, msg, headers, newurl
+        )
+
+
+class SearchParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.results = []
+        self.current = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "a" and "result__a" in attrs.get("class", ""):
+            self.current = {
+                "url": attrs.get("href", ""),
+                "title": "",
+            }
+
+    def handle_data(self, data):
+        if self.current is not None:
+            self.current["title"] += data
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.current is not None:
+            self.current["title"] = self.current["title"].strip()
+            if self.current["url"] and self.current["title"]:
+                self.results.append(self.current)
+            self.current = None
+
+
+class TextParser(HTMLParser):
+    SKIP = {"script", "style", "noscript", "svg", "nav", "footer"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skip_depth += 1
+        if tag in {"p", "div", "li", "tr", "br", "h1", "h2", "h3"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self.skip_depth:
+            self.skip_depth -= 1
+
+    def handle_data(self, data):
+        if not self.skip_depth:
+            value = " ".join(data.split())
+            if value:
+                self.parts.append(value)
+
+
+def is_official(url):
+    host = (urlparse(url).hostname or "").lower()
+
+    if host in OFFICIAL_DOMAINS:
+        return True
+
+    return (
+        host.endswith(".gov")
+        or host.endswith(".gov.uk")
+        or host.endswith(".gov.au")
+        or host.endswith(".gc.ca")
+        or host.endswith(".europa.eu")
+    )
+
+
+def search_official_sources(framework_name, edition):
+    query = " ".join(filter(None, [
+        framework_name,
+        edition,
+        "official framework controls requirements publication PDF",
+    ]))
+
+    search_url = "https://www.bing.com/search?" + urlencode({
+        "q": query,
+        "format": "rss",
+        "mkt": "en-US",
+    })
+
+    request = Request(
+        search_url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/rss+xml, application/xml, text/xml",
+        },
+    )
+
+    opener = build_opener(SafeRedirectHandler())
+
+    with opener.open(request, timeout=25) as response:
+        feed = response.read(2 * 1024 * 1024)
+
+    root = ET.fromstring(feed)
+    results = []
+    seen = set()
+
+    for item in root.findall(".//item"):
+        title = (item.findtext("title") or "").strip()
+        url = (item.findtext("link") or "").strip()
+
+        if not title or not url:
+            continue
+
+        try:
+            validate_public_url(url)
+        except Exception:
+            continue
+
+        if not is_official(url) or url in seen:
+            continue
+
+        seen.add(url)
+        results.append({
+            "title": title,
+            "url": url,
+            "source_type": "official_candidate",
+        })
+
+        if len(results) >= MAX_RESULTS:
+            break
+
+    return results
+
+def retrieve_official_source(source):
+    url = validate_public_url(source["url"])
+
+    request = Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/pdf,text/html,*/*",
+        },
+    )
+
+    opener = build_opener(SafeRedirectHandler())
+
+    with opener.open(request, timeout=25) as response:
+        final_url = response.geturl()
+        validate_public_url(final_url)
+
+        content_type = response.headers.get(
+            "Content-Type", ""
+        ).lower()
+
+        content = response.read(MAX_DOWNLOAD_SIZE + 1)
+
+    if len(content) > MAX_DOWNLOAD_SIZE:
+        raise ValueError("Source exceeds the 8 MB retrieval limit.")
+
+    if not content:
+        raise ValueError("Source is empty.")
+
+    is_pdf = (
+        "application/pdf" in content_type
+        or urlparse(final_url).path.lower().endswith(".pdf")
+        or content.startswith(b"%PDF")
+    )
+
+    if is_pdf:
+        filename = (
+            urlparse(final_url).path.rsplit("/", 1)[-1]
+            or "framework.pdf"
+        )
+
+        if not filename.lower().endswith(".pdf"):
+            filename += ".pdf"
+
+        extracted = extract_evidence(filename, content)
+        text = (extracted.get("text") or "").strip()
+
+        if extracted.get("readability") != "Text Extracted":
+            raise ValueError("PDF text could not be extracted reliably.")
+
+    else:
+        parser = TextParser()
+        parser.feed(content.decode("utf-8", errors="replace"))
+        text = "\n".join(parser.parts).strip()
+
+    if len(text) < 100:
+        raise ValueError("Source contains insufficient readable text.")
+
+    return {
+        "title": source["title"],
+        "url": final_url,
+        "text": text[:MAX_TEXT_LENGTH],
+        "characters_retrieved": len(text),
+    }
+
+
+async def research_framework(framework_name, edition=""):
+    if not framework_name or not framework_name.strip():
+        raise ValueError("Framework name is required.")
+
+    candidates = await asyncio.to_thread(
+        search_official_sources,
+        framework_name.strip(),
+        (edition or "").strip(),
+    )
+
+    if not candidates:
+        return {
+            "status": "no_official_sources_found",
+            "sources": [],
+            "source_text": "",
+            "warnings": [
+                "No recognized official publisher source was found. "
+                "Provide an official source URL or authorized document."
+            ],
+        }
+
+    retrieved = []
+    failures = []
+
+    for candidate in candidates[:MAX_RETRIEVALS]:
+        try:
+            source = await asyncio.to_thread(
+                retrieve_official_source,
+                candidate,
+            )
+            retrieved.append(source)
+        except Exception as exc:
+            logger.warning(
+                "Official framework source retrieval failed: %s",
+                type(exc).__name__,
+            )
+            failures.append({
+                "title": candidate["title"],
+                "url": candidate["url"],
+                "reason": type(exc).__name__,
+            })
+
+    source_text = "\n\n".join(
+        (
+            "SOURCE TITLE: " + item["title"]
+            + "\nSOURCE URL: " + item["url"]
+            + "\nSOURCE TEXT:\n" + item["text"]
+        )
+        for item in retrieved
+    )[:MAX_TEXT_LENGTH]
+
+    warnings = []
+
+    if failures:
+        warnings.append(
+            f"{len(failures)} official source(s) could not be retrieved."
+        )
+
+    if retrieved:
+        warnings.append(
+            "Retrieved text is not proof of complete framework coverage. "
+            "Verify the edition and completeness before approving controls."
+        )
+    else:
+        warnings.append(
+            "No official source could be read. Upload an authorized document "
+            "or provide another accessible official publication URL."
+        )
+
+    return {
+        "status": "sources_retrieved" if retrieved else "retrieval_failed",
+        "sources": [
+            {
+                "title": item["title"],
+                "url": item["url"],
+                "characters_retrieved": item["characters_retrieved"],
+            }
+            for item in retrieved
+        ],
+        "source_text": source_text,
+        "warnings": warnings,
+        "failed_sources": failures,
+    }
