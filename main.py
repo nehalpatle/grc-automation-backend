@@ -37,6 +37,7 @@ from modules.roles import router as roles_router
 from modules.regional_control_sets import router as regional_control_sets_router
 from modules.meetings import router as meetings_router
 from modules.assessments import router as assessments_router
+from modules.assessment_workflow import router as assessment_workflow_router
 
 # --------------------------------------------------
 # LOGGING
@@ -107,6 +108,7 @@ app.include_router(roles_router)
 app.include_router(regional_control_sets_router)
 app.include_router(meetings_router)
 app.include_router(assessments_router)
+app.include_router(assessment_workflow_router)
 
 # --------------------------------------------------
 # REQUEST MODELS

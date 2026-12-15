@@ -76,7 +76,8 @@ async def call_gemini(api_key, model, prompt, json_mode=False):
     request_options = {}
     if json_mode:
         request_options["config"] = types.GenerateContentConfig(
-            response_mime_type="application/json"
+            response_mime_type="application/json",
+            temperature=0.0,
         )
 
     for attempt in range(MAX_RETRIES):
@@ -179,7 +180,7 @@ async def call_groq(api_key, model, prompt, json_mode=False):
                     "content": prompt
                 }
             ],
-            "temperature": 0.1,
+            "temperature": 0.0,
             "max_completion_tokens": _groq_completion_token_limit()
         }
         if model.startswith("openai/gpt-oss-"):
@@ -266,7 +267,7 @@ def _is_fallback_worthy(exc):
     return any(token in name for token in ("timeout", "connection", "servererror", "resourceexhausted"))
 
 
-async def generate_ai_response(prompt, organization_id=None, json_mode=False):
+async def generate_ai_response(prompt, organization_id=None, json_mode=False, allow_fallback=True):
     """Use the saved provider, retry transient limits, then fail over safely.
 
     A process-wide semaphore prevents concurrent requests from multiplying token
@@ -285,6 +286,11 @@ async def generate_ai_response(prompt, organization_id=None, json_mode=False):
             logger.info("AI request completed | provider=%s | model=%s", provider, model)
             return response_text.strip()
         except Exception as primary_error:
+            if not allow_fallback:
+                logger.exception("AI request failed; provider fallback is disabled for this evaluation.")
+                raise RuntimeError(
+                    f"{provider} evaluation request failed: {type(primary_error).__name__}: {str(primary_error)[:260]}"
+                ) from primary_error
             if not _is_fallback_worthy(primary_error):
                 logger.exception("AI request failed; error is not eligible for provider fallback.")
                 raise RuntimeError(
@@ -320,12 +326,13 @@ async def generate_ai_response(prompt, organization_id=None, json_mode=False):
                 ) from fallback_error
 
 
-async def generate_framework_ai_response(prompt, organization_id=None):
-    """Framework extraction uses the same provider failover as every AI workflow."""
+async def generate_framework_ai_response(prompt, organization_id=None, allow_fallback=True):
+    """Generate JSON; callers may disable provider switching for reproducible evaluations."""
     return await generate_ai_response(
         prompt,
         organization_id=organization_id,
         json_mode=True,
+        allow_fallback=allow_fallback,
     )
 
 

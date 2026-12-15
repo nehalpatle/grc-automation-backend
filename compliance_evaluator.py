@@ -610,7 +610,64 @@ def safe_status(value):
     return value if value in STATUSES else "HUMAN REVIEW REQUIRED"
 
 
+
+def _rich_comment(points, section_heading):
+    """Build a cell with inline normal/red text; no colored cell backgrounds."""
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+
+    runs = CellRichText()
+    runs.append(TextBlock(InlineFont(b=True, color="263445"), section_heading + "\n"))
+    negative_terms = re.compile(
+        r"\b(unable to confirm|could not confirm|not provided|not found|no evidence|"
+        r"missing|insufficient|does not|did not|cannot confirm|cannot be confirmed|"
+        r"not demonstrated|not available|not recorded|not performed|however|"
+        r"but|although|yet|nevertheless)\b", re.IGNORECASE
+    )
+
+    def append_piece(value, negative=False):
+        if not value:
+            return
+        runs.append(TextBlock(InlineFont(color="C00000" if negative else "263445"), value))
+
+    for index, point in enumerate(points):
+        if index:
+            append_piece("\n\n")
+        status = safe_status(point.get("status"))
+        comment = clean(point.get("comment"))
+        if status == "NOT CONFIRMED":
+            append_piece(comment, True)
+        elif status == "CONFIRMED":
+            append_piece(comment, False)
+        elif status == "PARTIALLY CONFIRMED":
+            # Keep sentence punctuation and split around contrast / failure clauses.
+            parts = re.split(r"(?<=[.!?])\s+|\n+", comment)
+            for part in parts:
+                if not part:
+                    continue
+                append_piece(part, bool(negative_terms.search(part)))
+                append_piece(" ")
+        else:
+            append_piece(comment, True)
+    return runs
+
+
+def _control_overall_status(rule_status, operation_status):
+    rule_status = safe_status(rule_status)
+    operation_status = safe_status(operation_status)
+    if "HUMAN REVIEW REQUIRED" in (rule_status, operation_status):
+        return "HUMAN REVIEW REQUIRED"
+    if rule_status == "CONFIRMED" and operation_status == "CONFIRMED":
+        return "CONFIRMED"
+    if rule_status == "NOT CONFIRMED" and operation_status == "NOT CONFIRMED":
+        return "NOT CONFIRMED"
+    return "PARTIALLY CONFIRMED"
+
+
 def create_workbook(controls, evidence, parsed, entity, version):
+    from copy import copy
+    from openpyxl.cell.rich_text import CellRichText
+
     file_lookup = {item["filename"]: item for item in evidence}
     ai_results = {}
     for item in parsed.get("results", []):
@@ -619,13 +676,35 @@ def create_workbook(controls, evidence, parsed, entity, version):
             if control_number and control_number not in ai_results:
                 ai_results[control_number] = item
 
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Human Review"
-    ws.append(OUTPUT_COLUMNS)
+    template_path = Path(__file__).resolve().parent / "templates" / "ATSG_1_0_Entity_Human_Review_Workbook.xlsx"
+    if template_path.exists():
+        wb = load_workbook(template_path)
+    else:
+        raise HTTPException(status_code=500, detail="Human Review workbook template is missing from the backend deployment.")
+
+    required_sheets = ["Human Review", "Summary", "Controls for Human Review", "Missing Evidence", "Ambiguous Evidence"]
+    if any(name not in wb.sheetnames for name in required_sheets):
+        raise HTTPException(status_code=500, detail="Human Review template is missing one or more required worksheets.")
+
+    ws = wb["Human Review"]
+    # Use one unified evaluation record per control. AI and Human are alternative methods.
+    headers = [
+        "ATSG Version", "Control Number", "Rule Requirement", "Operation Requirement",
+        "Submitted Documents", "AI Evaluation Comment - Rule", "Human Reviewer Comment - Rule",
+        "AI Evaluation Comment - Operation", "Human Reviewer Comment - Operation",
+        "Rule Assessment Status", "Operational Assessment Status", "Review Notes",
+        "AI Proposed Feedback", "Improvement Required", "Client Improvement Plan",
+        "Target Deadline", "Client Remarks"
+    ]
+    prototype_styles = [copy(ws.cell(2, min(col, ws.max_column))._style) for col in range(1, 18)]
+    for row in range(ws.max_row, 1, -1):
+        ws.delete_rows(row, 1)
+    for col, header in enumerate(headers, start=1):
+        ws.cell(1, col, header)
+
     human_rows, missing_rows, ambiguous_rows = [], [], []
 
-    def normalize_points(section, required_points, file_lookup):
+    def normalize_points(section, required_points, method):
         if not isinstance(section, dict):
             section = {}
         raw_points = section.get("points")
@@ -635,37 +714,41 @@ def create_workbook(controls, evidence, parsed, entity, version):
         for item in raw_points:
             if isinstance(item, dict):
                 try:
-                    number = int(item.get("number"))
+                    by_number[int(item.get("number"))] = item
                 except (TypeError, ValueError):
                     continue
-                by_number[number] = item
         normalized = []
         for index, requirement in enumerate(required_points, start=1):
             point = by_number.get(index, {})
-            status = safe_status(point.get("status")) if point else "HUMAN REVIEW REQUIRED"
-            refs = validate_references(point.get("references", []), file_lookup)
-            comment = clean(point.get("comment"))
-            if not comment:
-                comment = (f"{index}. Human review is required because the AI did not return a reliable point-wise assessment for this requirement.")
-                status = "HUMAN REVIEW REQUIRED"
+            if method == "human":
+                status = safe_status(point.get("human_status")) if point else "HUMAN REVIEW REQUIRED"
+                comment = clean(point.get("reviewer_comment"))
+                if not comment:
+                    comment = "Human evaluation comment not provided."
+                    status = "HUMAN REVIEW REQUIRED"
             else:
-                comment = re.sub(r"^\s*\d+[.)]\s*", "", comment)
-                comment = f"{index}) {comment}"
-            if refs:
-                comment += "\nReference: " + "; ".join(
+                status = safe_status(point.get("status")) if point else "HUMAN REVIEW REQUIRED"
+                comment = clean(point.get("comment"))
+                if not comment:
+                    comment = "AI evaluation comment not provided."
+                    status = "HUMAN REVIEW REQUIRED"
+            refs = validate_references(point.get("references", []), file_lookup)
+            if refs and method == "ai":
+                comment += "\\nEvidence references: " + "; ".join(
                     (f'{ref["filename"]}, {ref["location"]}' if ref["location"] else ref["filename"]) for ref in refs
                 )
             normalized.append({
                 "number": index, "requirement": requirement, "status": status,
-                "comment": comment, "reviewer_comment": clean(point.get("reviewer_comment")), "references": refs,
-                "missing_evidence": clean(point.get("missing_evidence")),
-                "reason": clean(point.get("reason")),
-                "ambiguous_file": clean(point.get("ambiguous_file")),
+                "comment": f"{index}) {re.sub(r'^\\s*\\d+[.)]\\s*', '', comment)}",
+                "reviewer_comment": clean(point.get("reviewer_comment")),
+                "human_missing_evidence": clean(point.get("human_missing_evidence")),
+                "references": refs, "missing_evidence": clean(point.get("missing_evidence")),
+                "reason": clean(point.get("reason")), "ambiguous_file": clean(point.get("ambiguous_file")),
                 "ambiguity": clean(point.get("ambiguity")),
             })
         return normalized
 
-    def aggregate_status(points, section, required_text):
+    def aggregate_status(points, required_text):
         if not required_text or clean(required_text).upper() in {"N/A", "NOT APPLICABLE"}:
             return "CONFIRMED"
         if not points:
@@ -679,142 +762,188 @@ def create_workbook(controls, evidence, parsed, entity, version):
             return "NOT CONFIRMED"
         return "PARTIALLY CONFIRMED"
 
-    for control in controls:
+    for row_index, control in enumerate(controls, start=2):
         result = ai_results.get(control["control"], {})
+        method = clean(result.get("approval_method")).lower()
+        if method not in {"ai", "human"}:
+            method = "ai"
         rule_required = split_requirement_points(control["rule"])
         operation_required = split_requirement_points(control["operation"])
         rule = result.get("rule", {}) if isinstance(result.get("rule", {}), dict) else {}
         operation = result.get("operation", {}) if isinstance(result.get("operation", {}), dict) else {}
-        rule_points = normalize_points(rule, rule_required, file_lookup)
-        operation_points = normalize_points(operation, operation_required, file_lookup)
+        rule_points = normalize_points(rule, rule_required, method)
+        operation_points = normalize_points(operation, operation_required, method)
 
-        if not result:
-            rule_points = [{"number": i, "requirement": req, "status": "HUMAN REVIEW REQUIRED", "comment": f"{i}. Human review is required because the AI did not return this control.", "reviewer_comment": "", "references": [], "missing_evidence": "Assessment result for this point", "reason": "The model omitted this control", "ambiguous_file": "", "ambiguity": ""} for i, req in enumerate(rule_required, 1)]
-            operation_points = [{"number": i, "requirement": req, "status": "HUMAN REVIEW REQUIRED", "comment": f"{i}. Human review is required because the AI did not return this control.", "reviewer_comment": "", "references": [], "missing_evidence": "Assessment result for this point", "reason": "The model omitted this control", "ambiguous_file": "", "ambiguity": ""} for i, req in enumerate(operation_required, 1)]
-
-        rule_status = aggregate_status(rule_points, rule, control["rule"])
-        operation_status = aggregate_status(operation_points, operation, control["operation"])
-        if not rule_required:
-            rule_status = "CONFIRMED"
-            rule_comment = "N/A - requirement is explicitly marked Not Applicable; no assessment performed."
-        else:
-            rule_comment = "Evaluation result:-\n[Standard Evaluation - Rule]\n" + "\n\n".join(p["comment"] for p in rule_points)
-        if not operation_required:
-            operation_status = "CONFIRMED"
-            operation_comment = "N/A - requirement is explicitly marked Not Applicable; no assessment performed."
-        else:
-            operation_comment = "Evaluation result:-\n[Standard Evaluation - Operation]\n" + "\n\n".join(p["comment"] for p in operation_points)
-
+        rule_status = aggregate_status(rule_points, control["rule"])
+        operation_status = aggregate_status(operation_points, control["operation"])
+        overall_status = aggregate_status(
+            rule_points + operation_points,
+            "\\n".join([clean(control.get("rule")), clean(control.get("operation"))])
+        )
         submitted = result.get("submitted_documents", [])
         if not isinstance(submitted, list):
             submitted = []
-        # Include only exact, uploaded filenames named by the evaluator.
         submitted = list(dict.fromkeys(name for name in submitted if isinstance(name, str) and name in file_lookup))
-        feedback = safe_feedback(result.get("proposed_feedback"))
-        notes = clean(result.get("review_notes")) or "N/A"
-        rule_reviewer_comment = "\n".join(
-            f'{point["number"]}) {point["reviewer_comment"]}'
-            for point in rule_points if point.get("reviewer_comment")
-        )
-        operation_reviewer_comment = "\n".join(
-            f'{point["number"]}) {point["reviewer_comment"]}'
-            for point in operation_points if point.get("reviewer_comment")
-        )
-        ws.append([
-            control["version"] or version, control["control"], control["rule"], control["operation"],
-            ", ".join(submitted) if submitted else "None", rule_comment, rule_reviewer_comment, operation_comment, operation_reviewer_comment,
-            rule_status, operation_status, notes, feedback,
-        ])
+        ai_notes = clean(result.get("review_notes"))
+        human_notes = clean(result.get("human_review_notes"))
+        notes = human_notes if method == "human" else ai_notes
+        improvement_parts = []
+        for point in rule_points + operation_points:
+            gap = point.get("human_missing_evidence") if method == "human" else point.get("missing_evidence")
+            if gap:
+                improvement_parts.append(f'{point["number"]}) {gap}')
+        proposed = result.get("proposed_feedback") if isinstance(result.get("proposed_feedback"), dict) else {}
+        recommended = clean(proposed.get("improvement_plan") or proposed.get("recommended_action") or proposed.get("corrective_action"))
+        if recommended:
+            improvement_parts.insert(0, recommended)
+        improvement_plan = "\\n".join(dict.fromkeys(improvement_parts)) or "No improvement action recorded."
+        feedback = safe_feedback(proposed)
+
+        # Keep AI findings and optional human findings side by side in the workbook.
+        # The selected approval method determines the official Rule/Operation statuses.
+        ai_rule_points = normalize_points(rule, rule_required, "ai")
+        ai_operation_points = normalize_points(operation, operation_required, "ai")
+        human_rule_comments = []
+        human_operation_comments = []
+        if method == "human":
+            for point in rule_points:
+                human_rule_comments.append(f'{point["number"]}) [{point["status"]}] {clean(point.get("reviewer_comment")) or "No reviewer comment"}')
+            for point in operation_points:
+                human_operation_comments.append(f'{point["number"]}) [{point["status"]}] {clean(point.get("reviewer_comment")) or "No reviewer comment"}')
+        has_improvement = rule_status != "CONFIRMED" or operation_status != "CONFIRMED"
+        values = [
+            clean(control.get("version") or version), clean(control["control"]),
+            clean(control["rule"]), clean(control["operation"]),
+            ", ".join(submitted) if submitted else "None",
+            _rich_comment(ai_rule_points, "[Rule Evaluation]"),
+            "\\n".join(human_rule_comments) if human_rule_comments else "",
+            _rich_comment(ai_operation_points, "[Operation Evaluation]"),
+            "\\n".join(human_operation_comments) if human_operation_comments else "",
+            rule_status, operation_status,
+            notes or "N/A", feedback,
+            "Yes" if has_improvement else "No",
+            "", "", ""
+        ]
+        ws.append([None] * len(headers))
+        for col, value in enumerate(values, start=1):
+            cell = ws.cell(row_index, col, value)
+            if col <= len(prototype_styles):
+                cell._style = copy(prototype_styles[col - 1])
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            if col in (7, 9):
+                cell.fill = PatternFill(fill_type=None)
+        ws.row_dimensions[row_index].height = 110
 
         for area, points in (("Rule", rule_points), ("Operation", operation_points)):
             for point in points:
                 if point["status"] == "HUMAN REVIEW REQUIRED":
                     human_rows.append([control["control"], area, point["comment"], "; ".join(f'{r["filename"]} — {r["location"]}' for r in point["references"]) or "N/A"])
-                if point["status"] in ("NOT CONFIRMED", "PARTIALLY CONFIRMED") or point["missing_evidence"]:
-                    missing_rows.append([control["control"], area, point["number"], point["missing_evidence"] or "Specific requirement element is not demonstrated", point["reason"] or "The submitted evidence does not demonstrate this requirement point."])
+                if point["status"] in ("NOT CONFIRMED", "PARTIALLY CONFIRMED") or point["missing_evidence"] or point["human_missing_evidence"]:
+                    missing_rows.append([control["control"], area, point["number"], point["missing_evidence"] or point["human_missing_evidence"] or "Specific requirement element is not demonstrated", point["reason"] or "The selected evaluation does not demonstrate this requirement point."])
                 if point["ambiguous_file"] or point["ambiguity"]:
                     ambiguous_rows.append([control["control"], area, point["number"], point["ambiguous_file"] or "N/A", point["ambiguity"] or "Evidence requires human interpretation.", "A reliable conclusion cannot be made from the available evidence alone."])
 
-    header_fill = PatternFill("solid", fgColor="17365D")
-    status_colors = {"CONFIRMED": "C6EFCE", "PARTIALLY CONFIRMED": "FFEB9C", "NOT CONFIRMED": "FFC7CE", "HUMAN REVIEW REQUIRED": "D9E1F2"}
-    widths = [15, 18, 42, 42, 38, 60, 35, 60, 35, 24, 26, 45, 65]
-    for cell in ws[1]:
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = header_fill
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = ws.dimensions
-    ws.row_dimensions[1].height = 42
-    for i, width in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = width
-    for row in ws.iter_rows(min_row=2):
+    for row in ws.iter_rows(min_row=2, max_col=len(headers)):
         for cell in row:
             cell.alignment = Alignment(vertical="top", wrap_text=True)
-    for row_number in range(2, ws.max_row + 1):
-        for column in (10, 11):
-            ws.cell(row_number, column).fill = PatternFill("solid", fgColor=status_colors[ws.cell(row_number, column).value])
+            if cell.column in (7, 8, 9, 10, 11):
+                cell.fill = PatternFill(fill_type=None)
+    for cell in ws[1]:
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.fill = PatternFill(fill_type="solid", fgColor="17365D")
+        cell.font = Font(name="Arial", size=10, bold=True, color="FFFFFF")
+    ws.row_dimensions[1].height = 34
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:Q{max(1, ws.max_row)}"
+    ws.column_dimensions["F"].width = 16
+    ws.column_dimensions["G"].width = 48
+    ws.column_dimensions["H"].width = 48
+    ws.column_dimensions["K"].width = 20
+    ws.column_dimensions["L"].width = 38
+    ws.column_dimensions["M"].width = 30
+    ws.column_dimensions["N"].width = 18
+    ws.column_dimensions["O"].width = 48
+    ws.column_dimensions["P"].width = 18
+    ws.column_dimensions["Q"].width = 40
+    for row in range(2, ws.max_row + 1):
+        ws.cell(row, 16).number_format = "DD-MM-YYYY"
 
-    summary = wb.create_sheet("Summary")
-    summary.append(["Compliance Evaluation Summary"])
-    summary.append(["Assessment Status", "Rule Count", "Operation Count"])
+
+    # Populate template summary while retaining its original formatting/layout.
+    summary = wb["Summary"]
+    summary_prototype = [copy(summary.cell(3, col)._style) for col in range(1, 4)]
+    for row in range(summary.max_row, 2, -1):
+        summary.delete_rows(row, 1)
+    summary_values = []
     for status in STATUSES:
-        summary.append([status, sum(1 for row in ws.iter_rows(min_row=2, values_only=True) if row[9] == status), sum(1 for row in ws.iter_rows(min_row=2, values_only=True) if row[10] == status)])
-    summary.append([])
-    summary.append(["Total Controls", len(controls)])
+        summary_values.append([
+            status,
+            sum(1 for row in ws.iter_rows(min_row=2, values_only=True) if row[9] == status),
+            sum(1 for row in ws.iter_rows(min_row=2, values_only=True) if row[10] == status)
+        ])
+    for row_values in summary_values:
+        summary.append(row_values)
+        for col in range(1, 4):
+            summary.cell(summary.max_row, col)._style = copy(summary_prototype[col - 1])
+    summary.append([None, None, None])
+    summary.append(["Total Controls", len(controls), None])
+    for col in range(1, 4):
+        summary.cell(summary.max_row, col)._style = copy(summary_prototype[col - 1])
 
-    def add_table_sheet(title, headers, rows):
-        sheet = wb.create_sheet(title)
-        sheet.append(headers)
+    def fill_template_sheet(title, rows):
+        sheet = wb[title]
+        prototype = [copy(sheet.cell(2, col)._style) for col in range(1, sheet.max_column + 1)]
+        for row in range(sheet.max_row, 1, -1):
+            sheet.delete_rows(row, 1)
         for item in rows:
             sheet.append(item)
-        for cell in sheet[1]:
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = header_fill
-            cell.alignment = Alignment(wrap_text=True, vertical="center")
-        sheet.freeze_panes = "A2"
-        sheet.auto_filter.ref = sheet.dimensions
+            for col in range(1, min(len(item), len(prototype)) + 1):
+                sheet.cell(sheet.max_row, col)._style = copy(prototype[col - 1])
+        if not rows:
+            sheet.append(["No records identified."])
+            sheet.cell(2, 1)._style = copy(prototype[0])
         for row in sheet.iter_rows(min_row=2):
             for cell in row:
                 cell.alignment = Alignment(vertical="top", wrap_text=True)
-        for col in range(1, len(headers) + 1):
-            sheet.column_dimensions[get_column_letter(col)].width = 34 if col < 4 else 55
-        if not rows:
-            sheet.append(["No records identified."])
 
-    add_table_sheet("Controls for Human Review", ["Control Number", "Assessment Area", "Reason human review is required", "Relevant evidence/reference"], human_rows)
-    add_table_sheet("Missing Evidence", ["Control Number", "Assessment Area", "Requirement Point", "Missing Information/Evidence", "Reason it is required"], missing_rows)
-    add_table_sheet("Ambiguous Evidence", ["Control Number", "Assessment Area", "Requirement Point", "File Name", "What is unclear", "Why human interpretation may be required"], ambiguous_rows)
+    fill_template_sheet("Controls for Human Review", human_rows)
+    fill_template_sheet("Missing Evidence", missing_rows)
+    fill_template_sheet("Ambiguous Evidence", ambiguous_rows)
 
-    for row in summary.iter_rows():
-        for cell in row:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-    summary.column_dimensions["A"].width = 42
-    summary.column_dimensions["B"].width = 22
-    summary.column_dimensions["C"].width = 24
-    for row_number in (1, 2):
-        for cell in summary[row_number]:
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = header_fill
-
+    # Ensure any legacy entity label is replaced throughout textual workbook content.
+    entity = clean(entity) or "Selected Subsidiary"
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str) and cell.value:
+                    cell.value = re.sub(r"\b(?:ATSG|ATSE)\b", entity, cell.value, flags=re.IGNORECASE)
+                elif isinstance(cell.value, CellRichText):
+                    replaced = CellRichText()
+                    for run in cell.value:
+                        if isinstance(run, TextBlock):
+                            font = copy(run.font)
+                            replaced.append(TextBlock(font, re.sub(r"\b(?:ATSG|ATSE)\b", entity, run.text, flags=re.IGNORECASE)))
+                        else:
+                            replaced.append(re.sub(r"\b(?:ATSG|ATSE)\b", entity, str(run), flags=re.IGNORECASE))
+                    cell.value = replaced
     output = io.BytesIO()
     wb.save(output)
-    result = output.getvalue()
-    check = load_workbook(io.BytesIO(result), read_only=True, data_only=True)
-    expected_sheets = ["Human Review", "Summary", "Controls for Human Review", "Missing Evidence", "Ambiguous Evidence"]
-    if check.sheetnames != expected_sheets:
+    result_bytes = output.getvalue()
+    check = load_workbook(io.BytesIO(result_bytes), read_only=True, data_only=True)
+    if check.sheetnames != required_sheets:
         check.close()
         raise HTTPException(status_code=500, detail="Generated workbook sheet validation failed.")
-    check_ws = check["Human Review"]
-    if check_ws.max_row != len(controls) + 1 or check_ws.max_column != 13:
+    if check["Human Review"].max_row != len(controls) + 1 or check["Human Review"].max_column != 17:
         check.close()
         raise HTTPException(status_code=500, detail="Generated workbook control count or column count is incorrect.")
     check.close()
 
     safe_entity = re.sub(r"[^A-Za-z0-9_-]+", "_", entity).strip("_") or "Entity"
-    safe_version = re.sub(r"[^A-Za-z0-9_-]+", "_", version).strip("_") or "Version"
+    safe_version = re.sub(r"[^A-Za-z0-9_-]+", "_", clean(version)).strip("_") or "Version"
     safe_version = re.sub(r"^ATSG[_-]*", "", safe_version, flags=re.IGNORECASE) or "Version"
-    filename = f"ATSG_{safe_version}_{safe_entity}_Human_Review_Workbook.xlsx"
-    return result, filename
+    return result_bytes, f"{safe_version}_{safe_entity}_Human_Review_Workbook.xlsx"
 
 
 @router.post("/controls-preview")
@@ -875,6 +1004,7 @@ async def evaluate_compliance(
     selected_control_numbers: str = Form(""),
     module1_report: UploadFile | None = File(None),
     response_format: str = Form("xlsx"),
+    entity_name: str = Form(""),
 ):
     if (
         not evaluation_file.filename
@@ -902,6 +1032,7 @@ async def evaluate_compliance(
     controls, entity, version = read_evaluation_workbook(
         evaluation_content
     )
+    entity = clean(entity_name) or entity
 
     scope = clean(evaluation_scope).lower()
     unknown = []
@@ -1033,7 +1164,7 @@ async def evaluate_compliance(
                 )
                 control_labels = [clean(item.get("control")) for item in batch]
                 try:
-                    response = await generate_framework_ai_response(control_prompt)
+                    response = await generate_framework_ai_response(control_prompt, allow_fallback=False)
                     control_parsed = parse_ai_json(response)
                     if not isinstance(control_parsed, dict) or not isinstance(control_parsed.get("results"), list):
                         raise ValueError(
@@ -1085,6 +1216,7 @@ async def evaluate_compliance(
             return JSONResponse({
                 "entity": entity,
                 "version": version,
+                "evaluation_policy": {"provider_failover": False, "temperature": 0.0, "prompt_version": "vigilant-compliance-2026-12-15"},
                 "controls": controls,
                 "results": parsed.get("results", []),
                 "evidence_files": [item["filename"] for item in evidence],
@@ -1145,6 +1277,7 @@ async def create_final_review_workbook(
     evaluation_file: UploadFile = File(...),
     review_results: str = Form(...),
     evidence_files: list[UploadFile] = File(default=[]),
+    entity_name: str = Form(""),
 ):
     """Create the single final ATSG workbook after all on-screen human review is saved."""
     if not evaluation_file.filename or not evaluation_file.filename.lower().endswith(".xlsx"):
@@ -1153,6 +1286,7 @@ async def create_final_review_workbook(
     if len(evaluation_content) > MAX_FILE_SIZE:
         raise HTTPException(status_code=413, detail="Evaluation workbook exceeds the 20 MB limit.")
     controls, entity, version = read_evaluation_workbook(evaluation_content)
+    entity = clean(entity_name) or entity
     try:
         parsed = json.loads(review_results)
     except Exception as exc:
@@ -1186,6 +1320,18 @@ async def create_final_review_workbook(
         raise HTTPException(status_code=400, detail="No reviewed controls were submitted for final export.")
     # Selected-control assessments intentionally export only the controls that were evaluated.
     controls = [item for item in controls if item["control"] in returned_controls]
+
+    # AI and Human are alternative approved evaluation methods. Do not mix their statuses.
+    for result in parsed["results"]:
+        if not isinstance(result, dict):
+            continue
+        method = clean(result.get("approval_method")).lower()
+        if method == "human" and not result.get("human_approved"):
+            raise HTTPException(status_code=400, detail=f"Human evaluation for control {clean(result.get('control'))} is not approved.")
+        if method == "ai" and not result.get("ai_approved"):
+            raise HTTPException(status_code=400, detail=f"AI evaluation for control {clean(result.get('control'))} is not approved.")
+        if method not in {"ai", "human"}:
+            raise HTTPException(status_code=400, detail=f"Select an approved AI or Human evaluation for control {clean(result.get('control'))}.")
 
     file_bytes, filename = create_workbook(controls, evidence, parsed, entity, version)
     encoded_filename = quote(filename)
