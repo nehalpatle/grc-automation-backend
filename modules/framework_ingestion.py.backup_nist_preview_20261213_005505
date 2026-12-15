@@ -1,0 +1,413 @@
+﻿import logging
+import re
+from collections import Counter
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from sqlalchemy.orm import Session
+
+from database import get_db
+from evidence_checker import extract_evidence, parse_ai_json
+from gemini_service import generate_ai_response
+from models import User
+from services.permission_service import require_permission
+from services.organization_access_service import (
+    is_platform_admin,
+    require_organization_access,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/api/v1/framework-ingestion",
+    tags=["Framework Ingestion"],
+)
+
+MAX_FILE_SIZE = 15 * 1024 * 1024
+MAX_TEXT_LENGTH = 30000
+
+SUPPORTED_EXTENSIONS = {
+    ".pdf", ".docx", ".pptx", ".xlsx",
+    ".txt", ".csv", ".log",
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp",
+}
+
+
+def normalize_text(value):
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def validate_evidence_excerpt(control, source_text):
+    excerpt = control.get("evidence_excerpt")
+
+    if not isinstance(excerpt, str) or len(excerpt.strip()) < 12:
+        return False
+
+    return normalize_text(excerpt) in normalize_text(source_text)
+
+
+def build_extraction_prompt(
+    framework_name,
+    source_text,
+    source_filename,
+    source_url,
+):
+    return f"""
+You are a framework-document extraction assistant for a GRC platform.
+
+Your task is to extract information that ACTUALLY EXISTS in the supplied
+source. You must not invent, assume, complete, or generate missing controls.
+
+FRAMEWORK NAME:
+{framework_name or "Not specified"}
+
+SOURCE FILENAME:
+{source_filename or "Pasted text"}
+
+SOURCE URL:
+{source_url or "Not supplied"}
+
+SOURCE CONTENT:
+---------------- SOURCE START ----------------
+{source_text}
+---------------- SOURCE END ----------------
+
+STRICT EXTRACTION RULES:
+
+1. Extract framework categories and subcategories only when supported
+   by the source content.
+
+2. Extract controls or requirements only when actual requirement text
+   exists in the supplied source.
+
+3. Never create controls from category names, category counts,
+   expected counts, or summary statistics.
+
+4. Preserve original control references, identifiers and wording.
+
+5. Do not invent legal obligations, regulatory references, page numbers,
+   control IDs or source citations.
+
+6. Every extracted control MUST include an exact evidence_excerpt
+   copied from the supplied source. Keep it between 12 and 500 characters.
+   It must be a verbatim excerpt that supports the extracted control.
+
+7. If only category names or expected control counts are present,
+   return categories but an empty controls array.
+
+8. If the source is incomplete or ambiguous, report warnings.
+   Do not guess missing information.
+
+9. Identify likely duplicate controls, but do not silently remove them.
+
+10. Use lowercase criticality values: critical, high, medium, low.
+    If the source does not specify criticality, use medium and mark
+    that it was not explicitly specified.
+
+Return ONLY valid JSON. Do not use Markdown fences.
+
+Required JSON structure:
+
+{{
+  "framework_name": "name or null",
+  "framework_description": "description or null",
+  "publisher": "publisher or null",
+  "version": "version or null",
+  "categories": [
+    {{
+      "category_code": "original code or null",
+      "name": "category name",
+      "description": "description or null",
+      "parent_category": "parent name or null",
+      "expected_control_count": null
+    }}
+  ],
+  "controls": [
+    {{
+      "original_reference": "original ID or null",
+      "title": "control title",
+      "statement": "actual control requirement",
+      "description": "description or null",
+      "implementation_guidance": "guidance or null",
+      "category_name": "matching category or null",
+      "requirement_type": "type or general",
+      "criticality": "medium",
+      "criticality_source": "explicit or not_specified",
+      "applicability": null,
+      "source_page": null,
+      "source_clause": null,
+      "evidence_excerpt": "verbatim source excerpt"
+    }}
+  ],
+  "warnings": [],
+  "source_observations": []
+}}
+
+Do not return sample controls or illustrative controls.
+"""
+
+
+@router.post("/preview")
+async def preview_framework_ingestion(
+    source_method: str = Form(...),
+    framework_name: str = Form(default=""),
+    source_text: str = Form(default=""),
+    source_url: str = Form(default=""),
+    organization_id: int | None = Form(default=None),
+    file: UploadFile | None = File(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_permission("frameworks.manage")
+    ),
+):
+    if source_method not in {"builder", "document", "url"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Source method must be builder, document or url.",
+        )
+
+    if organization_id is not None:
+        require_organization_access(
+            db,
+            current_user,
+            organization_id,
+        )
+
+    if source_method == "builder" and file is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="AI-Assisted Builder accepts pasted text, not a file.",
+        )
+
+    if source_method == "document" and file is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a document.",
+        )
+
+    if source_method == "url" and not source_url.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Please provide the official source URL.",
+        )
+
+    if source_method == "url" and file is None and not source_text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "URL retrieval is not enabled yet. Supply extracted source "
+                "text or an authorized supporting document for preview."
+            ),
+        )
+
+    extracted = {
+        "text": source_text.strip(),
+        "readability": "Text Extracted",
+        "note": "",
+        "ocr_confidence": None,
+    }
+
+    source_filename = None
+
+    if file is not None:
+        source_filename = Path(file.filename or "").name
+        extension = Path(source_filename).suffix.lower()
+
+        if extension not in SUPPORTED_EXTENSIONS:
+            raise HTTPException(
+                status_code=415,
+                detail=f"Unsupported file extension: {extension or 'unknown'}.",
+            )
+
+        content = await file.read(MAX_FILE_SIZE + 1)
+
+        if len(content) > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail="File exceeds the 15 MB upload limit.",
+            )
+
+        if not content:
+            raise HTTPException(
+                status_code=400,
+                detail="The uploaded file is empty.",
+            )
+
+        extracted = extract_evidence(source_filename, content)
+
+        if extracted.get("readability") not in {
+            "Text Extracted",
+        }:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "The document could not be reliably extracted.",
+                    "readability": extracted.get("readability"),
+                    "note": extracted.get("note"),
+                },
+            )
+
+        if source_text.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either a document or pasted text, not both.",
+            )
+
+    text_content = (extracted.get("text") or "").strip()
+
+    if not text_content:
+        raise HTTPException(
+            status_code=422,
+            detail="No readable source content was found.",
+        )
+
+    text_content = text_content[:MAX_TEXT_LENGTH]
+
+    prompt = build_extraction_prompt(
+        framework_name=framework_name.strip(),
+        source_text=text_content,
+        source_filename=source_filename,
+        source_url=source_url.strip(),
+    )
+
+    try:
+        ai_response = await generate_ai_response(prompt)
+        result = parse_ai_json(ai_response)
+
+    except Exception as exc:
+        logger.exception("Framework ingestion preview failed.")
+        raise HTTPException(
+            status_code=502,
+            detail=f"AI extraction failed: {type(exc).__name__}.",
+        )
+
+    if not isinstance(result, dict):
+        raise HTTPException(
+            status_code=502,
+            detail="AI returned an invalid preview structure.",
+        )
+
+    categories = result.get("categories", [])
+    controls = result.get("controls", [])
+    warnings = result.get("warnings", [])
+    observations = result.get("source_observations", [])
+
+    if not isinstance(warnings, list):
+        warnings = ["AI returned invalid warning data."]
+
+    if not isinstance(categories, list):
+        categories = []
+        warnings.append("Category extraction returned an invalid structure.")
+
+    if not isinstance(controls, list):
+        controls = []
+        warnings.append("Control extraction returned an invalid structure.")
+
+    if not isinstance(observations, list):
+        observations = []
+
+    verified_controls = []
+    rejected_controls = []
+
+    for index, control in enumerate(controls):
+        if not isinstance(control, dict):
+            rejected_controls.append({
+                "index": index,
+                "reason": "Control record is not a JSON object.",
+            })
+            continue
+
+        title = str(control.get("title") or "").strip()
+        statement = str(control.get("statement") or "").strip()
+
+        if not title or not statement:
+            rejected_controls.append({
+                "index": index,
+                "reason": "Control title or requirement statement is missing.",
+            })
+            continue
+
+        if not validate_evidence_excerpt(control, text_content):
+            rejected_controls.append({
+                "index": index,
+                "reason": (
+                    "Supporting excerpt is missing or could not be "
+                    "verified against the supplied source."
+                ),
+            })
+            continue
+
+        control["title"] = title
+        control["statement"] = statement
+        control["preview_status"] = "needs_analyst_review"
+        verified_controls.append(control)
+
+    duplicate_keys = Counter()
+    duplicate_indices = []
+
+    for index, control in enumerate(verified_controls):
+        reference = normalize_text(control.get("original_reference"))
+        title = normalize_text(control.get("title"))
+
+        key = (
+            f"ref:{reference}"
+            if reference
+            else f"title:{title}"
+        )
+
+        duplicate_keys[key] += 1
+
+        if duplicate_keys[key] > 1:
+            duplicate_indices.append(index)
+            control["possible_duplicate"] = True
+        else:
+            control["possible_duplicate"] = False
+
+    if rejected_controls:
+        warnings.append(
+            f"{len(rejected_controls)} control record(s) were excluded "
+            "because their source evidence could not be verified."
+        )
+
+    if duplicate_indices:
+        warnings.append(
+            f"{len(duplicate_indices)} possible duplicate control record(s) "
+            "require analyst review."
+        )
+
+    if not verified_controls:
+        warnings.append(
+            "No verifiable control requirements were extracted. "
+            "Category names or expected counts alone are not controls."
+        )
+
+    return {
+        "status": "preview_ready",
+        "saved_to_database": False,
+        "source_method": source_method,
+        "organization_id": organization_id,
+        "framework_name": (
+            result.get("framework_name")
+            or framework_name.strip()
+            or None
+        ),
+        "framework_description": result.get("framework_description"),
+        "publisher": result.get("publisher"),
+        "version": result.get("version"),
+        "source_url": source_url.strip() or None,
+        "source_filename": source_filename,
+        "extraction": {
+            "readability": extracted.get("readability"),
+            "note": extracted.get("note"),
+            "ocr_confidence": extracted.get("ocr_confidence"),
+            "characters_processed": len(text_content),
+        },
+        "categories": categories,
+        "controls": verified_controls,
+        "rejected_controls": rejected_controls,
+        "warnings": warnings,
+        "source_observations": observations,
+        "review_required": True,
+    }
+
+

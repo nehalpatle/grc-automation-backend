@@ -1,0 +1,317 @@
+﻿from math import ceil
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import func, case
+from sqlalchemy.orm import Session
+
+from database import get_db
+from models import (
+    Assessment,
+    Organization,
+    OrganizationUserAssignment,
+    Subsidiary,
+    SubsidiaryUserAssignment,
+    User,
+)
+from services.permission_service import require_permission
+
+
+router = APIRouter(
+    prefix="/api/v1/dashboard",
+    tags=["Platform Dashboard"],
+)
+
+PLATFORM_ROLES = {"platform_super_admin", "platform_admin"}
+ORGANIZATION_ROLES = {"grc_manager", "grc_analyst", "viewer"}
+
+
+def get_accessible_organizations(db: Session, user: User):
+    roles = {role.name for role in user.roles}
+    query = db.query(Organization)
+
+    if roles.intersection(PLATFORM_ROLES):
+        return query
+
+    if roles.intersection(ORGANIZATION_ROLES):
+        assigned = (
+            db.query(OrganizationUserAssignment.organization_id)
+            .filter(
+                OrganizationUserAssignment.user_id == user.id,
+                OrganizationUserAssignment.is_active.is_(True),
+            )
+        )
+        return query.filter(
+            Organization.id.in_(assigned),
+            Organization.is_active.is_(True),
+        )
+
+    if "reviewer" in roles:
+        assigned = (
+            db.query(Assessment.organization_id)
+            .filter(Assessment.assigned_reviewer_id == user.id)
+            .distinct()
+        )
+        return query.filter(
+            Organization.id.in_(assigned),
+            Organization.is_active.is_(True),
+        )
+
+    return query.filter(Organization.id == -1)
+
+
+def get_assessment_query(
+    db: Session,
+    user: User,
+    organization_ids: list[int],
+):
+    query = db.query(Assessment).filter(
+        Assessment.organization_id.in_(organization_ids)
+    )
+
+    roles = {role.name for role in user.roles}
+
+    if roles.intersection(PLATFORM_ROLES):
+        return query
+
+    if "grc_manager" in roles:
+        return query
+
+    if "grc_analyst" in roles:
+        return query.filter(
+            Assessment.assigned_analyst_id == user.id
+        )
+
+    if "reviewer" in roles:
+        return query.filter(
+            Assessment.assigned_reviewer_id == user.id
+        )
+
+    return query.filter(Assessment.id == -1)
+
+
+def classify_assessments(rows):
+    result = {
+        "total": 0,
+        "draft": 0,
+        "in_progress": 0,
+        "pending_review": 0,
+        "completed": 0,
+        "other": 0,
+    }
+
+    for raw_status, raw_count in rows:
+        status_value = (
+            str(raw_status or "")
+            .strip()
+            .lower()
+            .replace("-", "_")
+            .replace(" ", "_")
+        )
+        count = int(raw_count or 0)
+        result["total"] += count
+
+        if status_value == "draft":
+            result["draft"] += count
+        elif status_value == "in_progress":
+            result["in_progress"] += count
+        elif status_value == "pending_review":
+            result["pending_review"] += count
+        elif status_value == "completed":
+            result["completed"] += count
+        else:
+            result["other"] += count
+
+    return result
+
+
+@router.get("/summary")
+def get_dashboard_summary(
+    q: str | None = Query(default=None, max_length=150),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_permission("organizations.view")
+    ),
+):
+    accessible_query = get_accessible_organizations(
+        db, current_user
+    )
+
+    organization_total = accessible_query.count()
+
+    organization_active = accessible_query.filter(
+        Organization.is_active.is_(True)
+    ).count()
+
+    organization_inactive = (
+        organization_total - organization_active
+    )
+
+    organization_ids = [
+        row[0]
+        for row in accessible_query.with_entities(
+            Organization.id
+        ).all()
+    ]
+
+    subsidiary_total = 0
+    subsidiary_active = 0
+    subsidiary_by_org = {}
+
+    if organization_ids:
+        subsidiary_rows = (
+            db.query(
+                Subsidiary.organization_id,
+                func.count(Subsidiary.id),
+                func.sum(
+                    case(
+                        (Subsidiary.is_active.is_(True), 1),
+                        else_=0,
+                    )
+                ),
+            )
+            .filter(
+                Subsidiary.organization_id.in_(organization_ids)
+            )
+            .group_by(Subsidiary.organization_id)
+            .all()
+        )
+
+        for org_id, total, active in subsidiary_rows:
+            total = int(total or 0)
+            active = int(active or 0)
+
+            subsidiary_by_org[org_id] = {
+                "total": total,
+                "active": active,
+            }
+
+            subsidiary_total += total
+            subsidiary_active += active
+
+
+    assigned_subsidiary_count = (
+        db.query(func.count(func.distinct(SubsidiaryUserAssignment.subsidiary_id)))
+        .filter(
+            SubsidiaryUserAssignment.user_id == current_user.id,
+            SubsidiaryUserAssignment.is_active.is_(True),
+            SubsidiaryUserAssignment.organization_id.in_(organization_ids),
+        )
+        .scalar()
+        or 0
+    ) if organization_ids else 0
+    assessment_query = get_assessment_query(
+        db,
+        current_user,
+        organization_ids,
+    ) if organization_ids else None
+
+    assessment_summary = classify_assessments(
+        assessment_query.with_entities(
+            Assessment.status,
+            func.count(Assessment.id),
+        ).group_by(Assessment.status).all()
+    ) if assessment_query is not None else classify_assessments([])
+
+    assessment_by_org = {}
+
+    if assessment_query is not None:
+        rows = (
+            assessment_query.with_entities(
+                Assessment.organization_id,
+                Assessment.status,
+                func.count(Assessment.id),
+            )
+            .group_by(
+                Assessment.organization_id,
+                Assessment.status,
+            )
+            .all()
+        )
+
+        for org_id, status_value, count in rows:
+            assessment_by_org.setdefault(org_id, []).append(
+                (status_value, count)
+            )
+
+    filtered_query = accessible_query
+
+    if q and q.strip():
+        term = f"%{q.strip()}%"
+        filtered_query = filtered_query.filter(
+            Organization.name.ilike(term)
+            | Organization.organization_code.ilike(term)
+            | Organization.industry.ilike(term)
+        )
+
+    matching_total = filtered_query.count()
+    total_pages = (
+        ceil(matching_total / page_size)
+        if matching_total else 0
+    )
+
+    organizations = (
+        filtered_query
+        .order_by(Organization.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+
+    organization_items = []
+
+    for organization in organizations:
+        subsidiary_data = subsidiary_by_org.get(
+            organization.id,
+            {"total": 0, "active": 0},
+        )
+
+        organization_items.append({
+            "id": organization.id,
+            "organization_code": organization.organization_code,
+            "name": organization.name,
+            "industry": organization.industry,
+            "is_active": organization.is_active,
+            "subsidiaries": subsidiary_data,
+            "assessments": classify_assessments(
+                assessment_by_org.get(organization.id, [])
+            ),
+            "compliance_status": None,
+            "risk_level": None,
+        })
+
+    return {
+        "summary": {
+            "organizations": {
+                "total": organization_total,
+                "active": organization_active,
+                "inactive": organization_inactive,
+            },
+            "subsidiaries": {
+                "total": subsidiary_total,
+                "active": subsidiary_active,
+                "inactive": subsidiary_total - subsidiary_active,
+            },
+            "assigned_subsidiaries": {
+                "total": assigned_subsidiary_count,
+            },
+            "assessments": assessment_summary,
+            "compliance": {
+                "available": False,
+                "status": "not_calculated",
+            },
+            "risk": {
+                "available": False,
+                "status": "not_calculated",
+            },
+        },
+        "organizations": organization_items,
+        "pagination": {
+            "page": page,
+            "page_size": page_size,
+            "total_items": matching_total,
+            "total_pages": total_pages,
+        },
+    }
+

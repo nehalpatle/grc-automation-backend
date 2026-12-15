@@ -1,0 +1,162 @@
+
+from pydantic import BaseModel, EmailStr, Field, ConfigDict
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+
+from database import get_db
+from models import User, Role
+from services.auth_service import hash_password
+from services.permission_service import require_permission
+
+
+router = APIRouter(
+    prefix="/api/v1/users",
+    tags=["User Management"],
+)
+
+
+class UserCreateRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=150)
+    email: EmailStr
+    password: str = Field(min_length=12, max_length=128)
+    role_name: str = Field(min_length=2, max_length=80)
+
+
+class UserResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    full_name: str
+    email: EmailStr
+    is_active: bool
+    is_verified: bool
+    roles: list[str]
+
+
+@router.post(
+    "/",
+    response_model=UserResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_user(
+    request: UserCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_permission("users.create")
+    ),
+):
+    email = str(request.email).strip().lower()
+    full_name = request.full_name.strip()
+
+    if not full_name:
+        raise HTTPException(
+            status_code=400,
+            detail="Full name cannot be empty.",
+        )
+
+    # Prevent duplicate email accounts.
+    existing_user = (
+        db.query(User)
+        .filter(func.lower(User.email) == email)
+        .first()
+    )
+
+    if existing_user:
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists.",
+        )
+
+    # Only assign roles that exist in the system.
+    role = (
+        db.query(Role)
+        .filter(Role.name == request.role_name)
+        .first()
+    )
+
+    if role is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Requested role does not exist.",
+        )
+
+    current_roles = {r.name for r in current_user.roles}
+
+    # Platform Admin cannot create another Platform Admin
+    # or grant Super Admin privileges.
+    if "platform_super_admin" not in current_roles:
+        allowed_roles = {
+            "grc_manager",
+            "grc_analyst",
+            "reviewer",
+            "viewer",
+        }
+
+        if request.role_name not in allowed_roles:
+            raise HTTPException(
+                status_code=403,
+                detail="You cannot assign this role.",
+            )
+
+    try:
+        new_user = User(
+            full_name=full_name,
+            email=email,
+            password_hash=hash_password(request.password),
+            is_active=True,
+            is_verified=True,
+            failed_login_attempts=0,
+        )
+
+        new_user.roles.append(role)
+
+        db.add(new_user)
+        db.commit()
+        db.refresh(new_user)
+
+        return UserResponse(
+            id=new_user.id,
+            full_name=new_user.full_name,
+            email=new_user.email,
+            is_active=new_user.is_active,
+            is_verified=new_user.is_verified,
+            roles=[r.name for r in new_user.roles],
+        )
+
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Account could not be created. Check for duplicate information.",
+        )
+
+
+@router.get(
+    "/",
+    response_model=list[UserResponse],
+)
+def list_users(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_permission("users.view")
+    ),
+):
+    users = (
+        db.query(User)
+        .order_by(User.id.asc())
+        .all()
+    )
+
+    return [
+        UserResponse(
+            id=user.id,
+            full_name=user.full_name,
+            email=user.email,
+            is_active=user.is_active,
+            is_verified=user.is_verified,
+            roles=[role.name for role in user.roles],
+        )
+        for user in users
+    ]
