@@ -44,6 +44,11 @@ class ControlSetCreate(BaseModel):
     description: str | None = None
 
 
+class ControlSetUpdate(BaseModel):
+    name: str = Field(min_length=2, max_length=200)
+    description: str | None = None
+
+
 class FrameworkControlCreate(BaseModel):
     framework_requirement_id: int
     priority: str = "medium"
@@ -113,16 +118,29 @@ def check_draft(version):
 
 
 def requirement_for_org(db, requirement_id, organization_id):
+    # Fetch by primary key first, then normalize legacy/imported values in
+    # Python. This avoids SQL collation/NULL differences between databases
+    # (SQLite locally vs PostgreSQL in deployment) from rejecting a control
+    # that the framework picker has already identified as approved.
     requirement = db.query(FrameworkRequirement).filter(
-        FrameworkRequirement.id == requirement_id,
-        FrameworkRequirement.is_active.is_(True),
-        FrameworkRequirement.validation_status == "approved",
+        FrameworkRequirement.id == requirement_id
     ).first()
 
     if not requirement:
+        raise HTTPException(404, "The selected framework requirement no longer exists. Refresh the framework controls.")
+
+    validation_status = str(requirement.validation_status or "approved").strip().casefold()
+    is_active = requirement.is_active is not False and requirement.is_active != 0
+
+    # Match the existing assessment Control Selection page: an active
+    # requirement is selectable unless it has explicitly been rejected.
+    # Draft/imported requirements are part of the framework catalogue and
+    # were previously visible in that picker; requiring "approved" here
+    # made the regional picker show zero controls for those frameworks.
+    if not is_active or validation_status == "rejected":
         raise HTTPException(
-            404,
-            "Approved, active framework requirement not found.",
+            409,
+            f"Framework requirement {requirement_id} is not selectable (status={validation_status or 'unset'}, active={is_active}). Only active, non-rejected requirements can be added.",
         )
 
     framework_version = db.query(FrameworkVersion).filter(
@@ -221,26 +239,14 @@ def create_control_set(
     if not region:
         raise HTTPException(404, "Active region not found for this organization.")
 
-    subsidiary = None
-    if payload.subsidiary_id is not None:
-        subsidiary = db.query(Subsidiary).filter(
-            Subsidiary.id == payload.subsidiary_id,
-            Subsidiary.organization_id == payload.organization_id,
-            Subsidiary.region_id == payload.region_id,
-            Subsidiary.is_active.is_(True),
-        ).first()
-        if not subsidiary:
-            raise HTTPException(404, "Active subsidiary not found for the selected organization and region.")
-
-    existing_query = db.query(RegionalControlSet).filter(
+    # Regional Control Sets are shared by every subsidiary in the region.
+    # This endpoint intentionally creates only region-level sets; there is no
+    # subsidiary_id in ControlSetCreate and no subsidiary-specific branch.
+    existing = db.query(RegionalControlSet).filter(
         RegionalControlSet.organization_id == payload.organization_id,
         RegionalControlSet.region_id == payload.region_id,
-    )
-    if payload.subsidiary_id is None:
-        existing_query = existing_query.filter(RegionalControlSet.subsidiary_id.is_(None))
-    else:
-        existing_query = existing_query.filter(RegionalControlSet.subsidiary_id == payload.subsidiary_id)
-    existing = existing_query.first()
+        RegionalControlSet.subsidiary_id.is_(None),
+    ).first()
 
     if existing:
         raise HTTPException(409, "A control set already exists for this organization and region.")
@@ -249,8 +255,8 @@ def create_control_set(
     control_set = RegionalControlSet(
         organization_id=payload.organization_id,
         region_id=payload.region_id,
-        subsidiary_id=payload.subsidiary_id,
-        control_set_code=(f"RCS-{payload.organization_id}-{payload.region_id}-{payload.subsidiary_id}" if payload.subsidiary_id else code),
+        subsidiary_id=None,
+        control_set_code=code,
         name=payload.name,
         description=payload.description,
         status="draft",
@@ -281,6 +287,23 @@ def create_control_set(
         "control_set_code": control_set.control_set_code,
         "status": control_set.status,
     }
+
+
+@router.put("/{set_id}")
+def update_control_set(
+    set_id: int,
+    payload: ControlSetUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _permission=Depends(require_manage()),
+):
+    item = get_set(db, set_id)
+    check_org_access(db, current_user, item.organization_id)
+    item.name = payload.name.strip()
+    item.description = payload.description.strip() if payload.description else None
+    db.commit()
+    db.refresh(item)
+    return {"message": "Regional Control Set details updated.", "id": item.id, "name": item.name, "description": item.description}
 
 
 @router.get("/organization/{organization_id}")
@@ -374,12 +397,56 @@ def create_draft_version(
         regional_control_set_id=item.id,
         version_number=number,
         version_name=f"Version {number}",
-        description="New draft version",
+        description="New editable regional draft version",
         configuration_method="manual",
         status="draft",
         created_by=current_user.id,
     )
     db.add(version)
+    db.flush()
+
+    # Start from the current finalized set so editing means modifying the
+    # existing regional baseline, not accidentally creating an empty set.
+    if latest:
+        existing_controls = db.query(RegionalControl).filter(
+            RegionalControl.regional_control_set_version_id == latest.id,
+            RegionalControl.is_active.is_(True),
+        ).all()
+        for source in existing_controls:
+            db.add(RegionalControl(
+                regional_control_set_version_id=version.id,
+                framework_requirement_id=source.framework_requirement_id,
+                source_recommendation_id=None,
+                control_code=source.control_code,
+                category_name=source.category_name,
+                control_title=source.control_title,
+                control_description=source.control_description,
+                applicability_justification=source.applicability_justification,
+                priority=source.priority,
+                is_mandatory=source.is_mandatory,
+                selection_source=source.selection_source,
+                display_order=source.display_order,
+                is_active=True,
+                created_by=current_user.id,
+            ))
+        existing_mandatory = db.query(RegionalMandatoryControl).filter(
+            RegionalMandatoryControl.regional_control_set_version_id == latest.id,
+            RegionalMandatoryControl.is_active.is_(True),
+        ).all()
+        for source in existing_mandatory:
+            db.add(RegionalMandatoryControl(
+                regional_control_set_version_id=version.id,
+                control_code=source.control_code,
+                title=source.title,
+                description=source.description,
+                regulatory_source=source.regulatory_source,
+                source_reference=source.source_reference,
+                applicability_justification=source.applicability_justification,
+                priority=source.priority,
+                is_active=True,
+                created_by=current_user.id,
+            ))
+
     item.current_version_number = number
     item.status = "draft"
     item.finalized_by = None
@@ -1208,6 +1275,7 @@ def preview_regional_control_excel(
 def import_regional_control_excel(
     version_id: int,
     file: UploadFile = File(...),
+    selected_rows: str | None = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     _permission=Depends(require_manage()),
@@ -1218,6 +1286,14 @@ def import_regional_control_excel(
     check_draft(version)
 
     filename, rows, errors = read_control_sheet_upload(file)
+    if selected_rows:
+        try:
+            selected_numbers = {int(value) for value in json.loads(selected_rows)}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise HTTPException(422, "Selected Excel row numbers are invalid.")
+        rows = [row for row in rows if int(row.get("row_number", 0)) in selected_numbers]
+        if not rows:
+            raise HTTPException(422, "Select at least one valid Excel control row to import.")
 
     prepared, validation_errors = validate_regional_excel_rows(
         db, control_set, version, rows

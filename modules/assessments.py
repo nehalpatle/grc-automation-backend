@@ -6,7 +6,11 @@ from sqlalchemy.exc import IntegrityError
 
 from database import get_db
 from modules.auth import get_current_user
-from models import User, Organization, Assessment, FrameworkVersion, Subsidiary
+from models import (
+    User, Organization, Assessment, FrameworkVersion, Subsidiary,
+    AssessmentWorkflow, RegionalControlSet, RegionalControlSetVersion,
+    RegionalControl, RegionalMandatoryControl, FrameworkRequirement
+)
 from models.organization_region import OrganizationRegion
 from schemas.assessment import AssessmentCreate, AssessmentUpdate, AssessmentResponse, AssessmentStatusUpdate
 from services.organization_access_service import (
@@ -101,11 +105,75 @@ def create_assessment(
         subsidiary = db.query(Subsidiary).filter(Subsidiary.id == request.subsidiary_id, Subsidiary.organization_id == request.organization_id).first()
         if not subsidiary:
             raise HTTPException(400, "The selected subsidiary does not belong to this organization.")
-    region_id = request.region_id or (subsidiary.region_id if subsidiary else None)
+    if subsidiary and not subsidiary.region_id:
+        raise HTTPException(400, "The selected subsidiary is not assigned to a region.")
+    # A subsidiary's region is authoritative; do not let the assessment form
+    # select a different region or a different regional Control Set.
+    region_id = subsidiary.region_id if subsidiary else request.region_id
     if region_id:
         region = db.query(OrganizationRegion).filter(OrganizationRegion.id == region_id, OrganizationRegion.organization_id == request.organization_id).first()
         if not region:
             raise HTTPException(400, "The selected region does not belong to this organization.")
+    regional_version = None
+    initial_controls = []
+    if region_id is not None:
+        regional_set = db.query(RegionalControlSet).filter(
+            RegionalControlSet.organization_id == request.organization_id,
+            RegionalControlSet.region_id == region_id,
+            RegionalControlSet.subsidiary_id.is_(None),
+            RegionalControlSet.is_active.is_(True),
+            RegionalControlSet.status == "finalized",
+        ).first()
+        if not regional_set:
+            raise HTTPException(
+                409,
+                "No finalized regional Control Set exists for this subsidiary's region. Finalize the region's common Control Set before creating an assessment.",
+            )
+        regional_version = db.query(RegionalControlSetVersion).filter(
+            RegionalControlSetVersion.regional_control_set_id == regional_set.id,
+            RegionalControlSetVersion.version_number == regional_set.current_version_number,
+            RegionalControlSetVersion.status == "finalized",
+        ).first()
+        if not regional_version:
+            raise HTTPException(409, "The region's active Control Set version is not finalized.")
+        framework_controls = db.query(RegionalControl).filter(
+            RegionalControl.regional_control_set_version_id == regional_version.id,
+            RegionalControl.is_active.is_(True),
+        ).all()
+        mandatory_controls = db.query(RegionalMandatoryControl).filter(
+            RegionalMandatoryControl.regional_control_set_version_id == regional_version.id,
+            RegionalMandatoryControl.is_active.is_(True),
+        ).all()
+        framework_requirement_ids = [c.framework_requirement_id for c in framework_controls if c.framework_requirement_id]
+        requirement_rows = db.query(FrameworkRequirement).filter(FrameworkRequirement.id.in_(framework_requirement_ids)).all() if framework_requirement_ids else []
+        requirement_by_id = {item.id: item for item in requirement_rows}
+        initial_controls = [
+            {
+                "control": c.control_code or f"REQ-{c.framework_requirement_id or c.id}",
+                "title": c.control_title,
+                "requirement": (requirement_by_id.get(c.framework_requirement_id).statement if requirement_by_id.get(c.framework_requirement_id) else None) or c.control_description or "",
+                "rule": (requirement_by_id.get(c.framework_requirement_id).rule_text if requirement_by_id.get(c.framework_requirement_id) else None) or c.control_description or "",
+                "operation": ((requirement_by_id.get(c.framework_requirement_id).operation_text or requirement_by_id.get(c.framework_requirement_id).implementation_guidance) if requirement_by_id.get(c.framework_requirement_id) else None) or "",
+                "criticality": c.priority or "medium",
+                "framework_requirement_id": c.framework_requirement_id,
+                "regional_control_id": c.id,
+                "source": c.selection_source or "Framework",
+            }
+            for c in framework_controls
+        ] + [
+            {
+                "control": c.control_code,
+                "title": c.title,
+                "requirement": c.description or "",
+                "rule": c.description or "",
+                "operation": "",
+                "criticality": c.priority or "high",
+                "regional_control_id": c.id,
+                "source": "Regional mandatory",
+            }
+            for c in mandatory_controls
+        ]
+
     item = Assessment(
         organization_id=request.organization_id,
         assessment_code=_next_code(db, request.organization_id),
@@ -124,6 +192,17 @@ def create_assessment(
     )
     try:
         db.add(item)
+        db.flush()
+        if regional_version is not None:
+            db.add(AssessmentWorkflow(
+                assessment_id=item.id,
+                scope_version=1,
+                controls=initial_controls,
+                control_changes=[],
+                evidence_records=[],
+                evaluation_runs=[],
+                improvement_plans=[],
+            ))
         db.commit()
         db.refresh(item)
         return item

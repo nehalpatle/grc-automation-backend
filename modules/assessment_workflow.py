@@ -143,6 +143,43 @@ def get_assessment_workflow(assessment_id: int, db: Session = Depends(get_db), c
         if subsidiary and subsidiary.region_id:
             assessment.region_id = subsidiary.region_id
     row = _workflow(db, assessment.id)
+    # Backfill legacy assessment snapshots whose Operation field was populated
+    # with applicability rationale (or left blank) instead of the framework's
+    # actual operation_text / implementation_guidance.
+    saved_controls = list(row.controls or [])
+    requirement_ids = [c.get("framework_requirement_id") for c in saved_controls if isinstance(c, dict) and c.get("framework_requirement_id")]
+    if requirement_ids:
+        from models import FrameworkRequirement
+        requirement_rows = db.query(FrameworkRequirement).filter(FrameworkRequirement.id.in_(requirement_ids)).all()
+        requirement_by_id = {item.id: item for item in requirement_rows}
+        regional_control_ids = [c.get("regional_control_id") for c in saved_controls if isinstance(c, dict) and c.get("regional_control_id")]
+        from models import RegionalControl
+        regional_rows = db.query(RegionalControl).filter(RegionalControl.id.in_(regional_control_ids)).all() if regional_control_ids else []
+        regional_by_id = {item.id: item for item in regional_rows}
+        changed = False
+        for control in saved_controls:
+            requirement = requirement_by_id.get(control.get("framework_requirement_id"))
+            if not requirement:
+                continue
+            actual_operation = (requirement.operation_text or requirement.implementation_guidance or "").strip()
+            actual_rule = (requirement.rule_text or requirement.statement or "").strip()
+            old_regional = regional_by_id.get(control.get("regional_control_id"))
+            old_rationale = str(old_regional.applicability_justification or "").strip() if old_regional else ""
+            saved_operation = str(control.get("operation") or "").strip()
+            if actual_operation and (not saved_operation or (old_rationale and saved_operation == old_rationale)):
+                if saved_operation != actual_operation:
+                    control["operation"] = actual_operation
+                    changed = True
+            saved_rule = str(control.get("rule") or "").strip()
+            old_description = str(old_regional.control_description or "").strip() if old_regional else ""
+            if actual_rule and (not saved_rule or (old_description and saved_rule == old_description)) and saved_rule != actual_rule:
+                control["rule"] = actual_rule
+                changed = True
+            if requirement.statement and not str(control.get("requirement") or "").strip():
+                control["requirement"] = requirement.statement
+                changed = True
+        if changed:
+            row.controls = saved_controls
     db.commit()
     return {
         "assessment_id": assessment.id,
@@ -525,60 +562,95 @@ async def import_improvement_plan(assessment_id: int, workbook: UploadFile = Fil
 
 @router.post("/{assessment_id}/workflow/client-evaluation.xlsx")
 def export_client_evaluation(assessment_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Export saved evaluation using the exact five-sheet Human Review template."""
     assessment = _get_accessible(db, current_user, assessment_id)
     row = _workflow(db, assessment.id)
     if not row.evaluation_runs:
         raise HTTPException(409, "Run and save an evaluation before exporting the client evaluation workbook.")
+
     latest = row.evaluation_runs[-1]
     controls = row.controls or latest.get("controls") or []
-    results = {str(x.get("control", "")).casefold(): x for x in (latest.get("results") or []) if isinstance(x, dict)}
-    plan_items = {}
-    if row.improvement_plans:
-        for item in (row.improvement_plans[-1].get("items") or []):
-            plan_items[str(item.get("control", "")).casefold()] = item
-    from models import Organization, Subsidiary
-    from models.organization_region import OrganizationRegion
-    organization = db.query(Organization).filter(Organization.id == assessment.organization_id).first()
-    subsidiary = db.query(Subsidiary).filter(Subsidiary.id == assessment.subsidiary_id).first() if assessment.subsidiary_id else None
-    region = db.query(OrganizationRegion).filter(OrganizationRegion.id == assessment.region_id).first() if assessment.region_id else None
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Evaluation & Improvement"
-    ws.append(["Assessment Code", assessment.assessment_code])
-    ws.append(["Assessment", assessment.assessment_name])
-    ws.append(["Organization", organization.name if organization else str(assessment.organization_id)])
-    ws.append(["Region", region.region_name if region else "Not specified"])
-    ws.append(["Subsidiary", subsidiary.name if subsidiary else "Organization-wide"])
-    ws.append(["Scope Version", latest.get("scope_version", row.scope_version)])
-    ws.append(["Evaluation Run", latest.get("run_number")])
-    ws.append([])
-    ws.append(["Control Number", "Control Name", "Control Requirement", "Control Operation", "Control Rule", "Rule Status", "Operation Status", "AI Evaluation Summary", "Evidence References", "Improvement Required", "Client Improvement Plan", "Target Deadline", "Client Remarks"])
+    raw_results = latest.get("results") or []
+    result_by_control = {
+        str(item.get("control", "")).casefold(): item
+        for item in raw_results if isinstance(item, dict)
+    }
+
+    # Keep every saved control in the export, even if an upstream run omitted a result.
+    # Missing AI points are explicitly marked for human review; no assessment is invented.
+    import re
+    from compliance_evaluator import create_workbook, split_requirement_points
+    normalized_results = []
+    evidence_names = set()
     for control in controls:
-        number = str(control.get("control") or control.get("control_number") or "")
-        result = results.get(number.casefold(), {})
-        rule = result.get("rule") if isinstance(result.get("rule"), dict) else {}
-        operation = result.get("operation") if isinstance(result.get("operation"), dict) else {}
-        points = (rule.get("points") or []) + (operation.get("points") or [])
-        summary = "\n".join(str(p.get("comment", "")) for p in points if p.get("comment")) or str(result.get("review_notes") or "")
-        refs = sorted({str(ref.get("filename")) for p in points for ref in (p.get("references") or []) if isinstance(ref, dict) and ref.get("filename")})
-        statuses = [str(rule.get("status") or ""), str(operation.get("status") or "")]
-        if any(s.upper() in {"NOT CONFIRMED", "PARTIALLY CONFIRMED", "HUMAN REVIEW REQUIRED"} for s in statuses):
-            improvement_required = "Yes"
-        elif len(statuses) == 2 and all(s.upper() == "CONFIRMED" for s in statuses):
-            improvement_required = "No"
-        else:
-            improvement_required = "Pending"
-        plan = plan_items.get(number.casefold(), {})
-        ws.append([number, control.get("title") or control.get("control_name"), control.get("requirement") or control.get("rule"), control.get("operation"), control.get("rule"), statuses[0], statuses[1], summary, "; ".join(refs), improvement_required, plan.get("improvement_plan", ""), plan.get("deadline", ""), plan.get("client_remarks", "")])
-    ws.freeze_panes = "A10"
-    ws.auto_filter.ref = f"A9:M{ws.max_row}"
-    for cell in ws[9]:
-        cell.font = cell.font.copy(bold=True)
-    for col, width in {"A":18,"B":34,"C":55,"D":45,"E":45,"F":22,"G":22,"H":65,"I":38,"J":20,"K":55,"L":20,"M":45}.items():
-        ws.column_dimensions[col].width = width
-    stream = io.BytesIO(); wb.save(stream); stream.seek(0)
-    filename = f"{assessment.assessment_code}_Client_Evaluation_Improvement_V{row.scope_version}.xlsx"
-    return StreamingResponse(stream, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+        number = str(control.get("control") or control.get("control_number") or "").strip()
+        existing = result_by_control.get(number.casefold(), {})
+        normalized = dict(existing)
+        normalized["control"] = number
+        submitted = existing.get("submitted_documents") if isinstance(existing.get("submitted_documents"), list) else []
+        evidence_names.update(str(name) for name in submitted if name)
+        for section, field in (("rule", "rule"), ("operation", "operation")):
+            source = existing.get(section) if isinstance(existing.get(section), dict) else {}
+            required = split_requirement_points(control.get(field) or (control.get("requirement") if field == "rule" else ""))
+            by_number = {}
+            for point in source.get("points", []) if isinstance(source.get("points"), list) else []:
+                if isinstance(point, dict):
+                    try: by_number[int(point.get("number"))] = point
+                    except (TypeError, ValueError): pass
+            points = []
+            for index, requirement in enumerate(required, 1):
+                point = dict(by_number.get(index, {}))
+                if not point:
+                    point = {"number": index, "status": "HUMAN REVIEW REQUIRED",
+                             "comment": "AI did not return a point-wise assessment for this requirement. Human review is required.",
+                             "references": [], "missing_evidence": "Point-wise assessment is missing.",
+                             "reason": "The evaluation run did not contain a result for this requirement point."}
+                point["number"] = index
+                point.setdefault("requirement", requirement)
+                refs = point.get("references", []) if isinstance(point.get("references"), list) else []
+                for ref in refs:
+                    if isinstance(ref, dict) and ref.get("filename"):
+                        evidence_names.add(str(ref["filename"]))
+                # Retain the cited file name in the export; the original evaluation
+                # comment keeps any detailed reference text already supplied by AI.
+                point["references"] = [{"filename": str(ref.get("filename")), "location": "", "quote": ""}
+                                        for ref in refs if isinstance(ref, dict) and ref.get("filename")]
+                points.append(point)
+            status = str(source.get("status") or "HUMAN REVIEW REQUIRED")
+            if points and any(str(p.get("status", "")).upper() == "HUMAN REVIEW REQUIRED" for p in points):
+                status = "HUMAN REVIEW REQUIRED"
+            normalized[section] = {"status": status, "points": points}
+        normalized_results.append(normalized)
+
+    # create_workbook validates references against the supplied file list. The saved
+    # evaluation comments already retain the exact reference text; filename-only
+    # evidence records preserve those source names without fabricating locations.
+    evidence = [{"filename": name, "text": "", "readability": "saved", "note": "Previously submitted evidence"} for name in sorted(evidence_names)]
+    from models import Organization
+    organization = db.query(Organization).filter(Organization.id == assessment.organization_id).first()
+    entity = organization.name if organization else "Selected Subsidiary"
+    version = str(latest.get("framework_version") or assessment.framework_version_id or "1.0")
+    workbook_bytes, filename = create_workbook(controls, evidence, {"results": normalized_results}, entity, version)
+
+    # Carry the latest client improvement-plan entries into columns O-Q.
+    if row.improvement_plans:
+        from openpyxl import load_workbook
+        import re
+        stream = io.BytesIO(workbook_bytes)
+        wb = load_workbook(stream)
+        ws = wb["Human Review"]
+        plans = {str(item.get("control", "")).casefold(): item for item in (row.improvement_plans[-1].get("items") or []) if isinstance(item, dict)}
+        for r in range(2, ws.max_row + 1):
+            key = str(ws.cell(r, 2).value or "").casefold()
+            plan = plans.get(key, {})
+            ws.cell(r, 15, plan.get("improvement_plan", ""))
+            ws.cell(r, 16, plan.get("deadline", ""))
+            ws.cell(r, 17, plan.get("client_remarks", ""))
+        out = io.BytesIO(); wb.save(out); workbook_bytes = out.getvalue()
+
+    safe_code = re.sub(r"[^A-Za-z0-9_-]+", "_", assessment.assessment_code or "Assessment")
+    filename = f"{safe_code}_Human_Review_Workbook.xlsx"
+    return StreamingResponse(io.BytesIO(workbook_bytes), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"})
 
 
 @router.post("/{assessment_id}/workflow/reevaluate")
