@@ -805,11 +805,21 @@ def create_workbook(controls, evidence, parsed, entity, version):
         ai_operation_points = normalize_points(operation, operation_required, "ai")
         human_rule_comments = []
         human_operation_comments = []
-        if method == "human":
-            for point in rule_points:
-                human_rule_comments.append(f'{point["number"]}) [{point["status"]}] {clean(point.get("reviewer_comment")) or "No reviewer comment"}')
-            for point in operation_points:
-                human_operation_comments.append(f'{point["number"]}) [{point["status"]}] {clean(point.get("reviewer_comment")) or "No reviewer comment"}')
+        human_rule = result.get("human_rule") if isinstance(result.get("human_rule"), dict) else {}
+        human_operation = result.get("human_operation") if isinstance(result.get("human_operation"), dict) else {}
+        for section_points, human_section, target in (
+            (rule_points, human_rule, human_rule_comments),
+            (operation_points, human_operation, human_operation_comments),
+        ):
+            human_points = human_section.get("points") if isinstance(human_section.get("points"), list) else []
+            for index, point in enumerate(section_points):
+                human_point = human_points[index] if index < len(human_points) and isinstance(human_points[index], dict) else {}
+                reviewer_comment = clean(human_point.get("comment") or human_point.get("reviewer_comment") or point.get("reviewer_comment"))
+                if reviewer_comment:
+                    target.append(f'{point["number"]}) [{clean(human_point.get("status") or point.get("status"))}] {reviewer_comment}')
+            overall_comment = clean(human_section.get("comment") or human_section.get("reviewer_comment"))
+            if overall_comment:
+                target.insert(0, overall_comment)
         has_improvement = rule_status != "CONFIRMED" or operation_status != "CONFIRMED"
         values = [
             clean(control.get("version") or version), clean(control["control"]),
@@ -830,8 +840,6 @@ def create_workbook(controls, evidence, parsed, entity, version):
             if col <= len(prototype_styles):
                 cell._style = copy(prototype_styles[col - 1])
             cell.alignment = Alignment(vertical="top", wrap_text=True)
-            if col in (7, 9):
-                cell.fill = PatternFill(fill_type=None)
         ws.row_dimensions[row_index].height = 110
 
         for area, points in (("Rule", rule_points), ("Operation", operation_points)):
@@ -846,8 +854,6 @@ def create_workbook(controls, evidence, parsed, entity, version):
     for row in ws.iter_rows(min_row=2, max_col=len(headers)):
         for cell in row:
             cell.alignment = Alignment(vertical="top", wrap_text=True)
-            if cell.column in (7, 8, 9, 10, 11):
-                cell.fill = PatternFill(fill_type=None)
     for cell in ws[1]:
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.fill = PatternFill(fill_type="solid", fgColor="17365D")
@@ -866,6 +872,13 @@ def create_workbook(controls, evidence, parsed, entity, version):
     ws.column_dimensions["P"].width = 18
     ws.column_dimensions["Q"].width = 40
     for row in range(2, ws.max_row + 1):
+        for status_col in (10, 11):
+            status = safe_status(ws.cell(row, status_col).value)
+            current_font = copy(ws.cell(row, status_col).font)
+            current_font = Font(name=current_font.name or "Arial", size=current_font.sz or 10,
+                                bold=current_font.bold, italic=current_font.italic,
+                                color="C00000" if status in {"NOT CONFIRMED", "PARTIALLY CONFIRMED", "HUMAN REVIEW REQUIRED"} else "000000")
+            ws.cell(row, status_col).font = current_font
         ws.cell(row, 16).number_format = "DD-MM-YYYY"
 
 
@@ -918,6 +931,9 @@ def create_workbook(controls, evidence, parsed, entity, version):
         for row in sheet.iter_rows():
             for cell in row:
                 if isinstance(cell.value, str) and cell.value:
+                    # ATSG Version is a fixed column heading and must never be entity-replaced.
+                    if cell.value.strip() == "ATSG Version":
+                        continue
                     cell.value = re.sub(r"\b(?:ATSG|ATSE)\b", entity, cell.value, flags=re.IGNORECASE)
                 elif isinstance(cell.value, CellRichText):
                     replaced = CellRichText()
