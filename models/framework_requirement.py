@@ -5,6 +5,7 @@ from sqlalchemy import (
     String,
     Text,
     Boolean,
+    JSON,
     DateTime,
     ForeignKey,
     Index,
@@ -64,6 +65,13 @@ class FrameworkRequirement(Base):
 
     source_evidence_excerpt = Column(Text, nullable=True)
 
+    # Preserves source-specific spreadsheet columns.
+    custom_attributes = Column(
+        JSON,
+        nullable=False,
+        default=dict,
+    )
+
     requirement_type = Column(
         String(100),
         nullable=False,
@@ -98,6 +106,7 @@ class FrameworkRequirement(Base):
         default="draft",
     )
 
+    # Corrected: Boolean only, no JSON type here.
     is_active = Column(
         Boolean,
         nullable=False,
@@ -116,7 +125,10 @@ class FrameworkRequirement(Base):
         nullable=True,
     )
 
-    validated_at = Column(DateTime(timezone=True), nullable=True)
+    validated_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     created_at = Column(
         DateTime(timezone=True),
