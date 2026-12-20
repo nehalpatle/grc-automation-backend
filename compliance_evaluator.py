@@ -130,6 +130,12 @@ def read_evaluation_workbook(content):
                 continue
 
             criticality_col = find_column(headers, ["Criticality", "Priority", "Risk Level"])
+            title_col = find_column(headers, ["Control Title", "Title", "Control Name", "Requirement Name"])
+            evaluation_criteria_col = find_column(headers, ["Evaluation Criteria", "Assessment Criteria", "Verification Criteria", "Control Statement"])
+            assumed_risk_col = find_column(headers, ["Assumed Risk", "Risk Description", "Potential Risk"])
+            iso_reference_col = find_column(headers, ["ISO Reference", "ISO Clause", "Standard Reference"])
+            section_col = find_column(headers, ["Section", "Clause", "Domain"])
+            category_col = find_column(headers, ["Category", "Control Category", "Control Domain"])
             version_col = find_column(
                 headers, ["Framework Version", "Version"]
             )
@@ -178,9 +184,17 @@ def read_evaluation_workbook(content):
                 priority = clean(criticality).lower()
                 if priority not in {"critical", "high", "medium", "low"}:
                     priority = "medium"
+                def cell(column):
+                    return data_row[column] if column is not None and column < len(data_row) else ""
                 controls.append({
                     "control": clean(control),
                     "version": clean(version) or "N/A",
+                    "title": clean(cell(title_col)),
+                    "evaluation_criteria": clean(cell(evaluation_criteria_col)),
+                    "assumed_risk": clean(cell(assumed_risk_col)),
+                    "iso_reference": clean(cell(iso_reference_col)),
+                    "section": clean(cell(section_col)),
+                    "category": clean(cell(category_col)),
                     "rule": clean(rule) or "N/A",
                     "operation": clean(operation) or "N/A",
                     "criticality": priority,
@@ -455,6 +469,13 @@ def build_prompt(controls, evidence, module1_report_text="", entity="Entity"):
             **control,
             "rule_points": split_requirement_points(control.get("rule")),
             "operation_points": split_requirement_points(control.get("operation")),
+            "evaluation_context": {
+                "evaluation_criteria": clean(control.get("evaluation_criteria")),
+                "assumed_risk": clean(control.get("assumed_risk")),
+                "iso_reference": clean(control.get("iso_reference")),
+                "section": clean(control.get("section")),
+                "category": clean(control.get("category")),
+            },
         })
 
     evidence_data = [
@@ -474,6 +495,7 @@ Evaluate only the supplied controls and uploaded evidence. The original evaluati
 
 NON-NEGOTIABLE:
 - Preserve control number, version, Rule Requirement and Operation Requirement exactly; do not rewrite them.
+- Use Evaluation Criteria as the assessment test/acceptance criteria for the control. Use Assumed Risk to understand the risk the control is intended to mitigate. Use ISO Reference, Section and Category as context, not as substitutes for evidence.
 - Assess Rule (documented requirements) and Operation (actual execution) independently.
 - Each requirement point must have exactly one assessment point, in the same order and with the same numbering. Do not merge, skip or add points.
 - A policy, procedure, template or blank form may support Rule but is not proof that an activity occurred.
@@ -986,7 +1008,7 @@ async def create_selected_control_workbook(controls_json: str = Form(...)):
     wb = Workbook()
     ws = wb.active
     ws.title = "Evaluation Controls"
-    ws.append(["Framework Version", "Control Number", "Rule Requirement", "Operation Requirement", "Criticality"])
+    ws.append(["Framework Version", "Control Number", "Control Title", "Evaluation Criteria", "Assumed Risk", "Rule Requirement", "Operation Requirement", "ISO Reference", "Section", "Category", "Criticality"])
     seen = set()
     for index, item in enumerate(controls, start=1):
         if not isinstance(item, dict):
@@ -995,14 +1017,21 @@ async def create_selected_control_workbook(controls_json: str = Form(...)):
         if not control_no or control_no in seen:
             continue
         seen.add(control_no)
-        rule = clean(item.get("rule") or item.get("statement") or item.get("requirement") or item.get("description"))
-        operation = clean(item.get("operation") or item.get("operation_text") or item.get("implementation_guidance"))
-        if not rule and not operation:
+        rule = clean(item.get("rule") or item.get("rule_text") or item.get("rule_requirement"))
+        operation = clean(item.get("operation") or item.get("operation_text") or item.get("operational_requirement") or item.get("implementation_guidance"))
+        evaluation_criteria = clean(item.get("evaluation_criteria") or item.get("statement") or item.get("requirement") or item.get("description"))
+        if not rule and not operation and not evaluation_criteria:
             continue
         priority = clean(item.get("criticality") or item.get("priority") or "medium").lower()
         if priority not in {"critical", "high", "medium", "low"}:
             priority = "medium"
-        ws.append([clean(item.get("version") or item.get("framework_version") or "N/A"), control_no, rule, operation, priority])
+        ws.append([
+            clean(item.get("version") or item.get("framework_version") or "N/A"), control_no,
+            clean(item.get("title") or item.get("control_title") or ""), evaluation_criteria,
+            clean(item.get("assumed_risk") or ""), rule, operation,
+            clean(item.get("iso_reference") or ""), clean(item.get("section") or ""),
+            clean(item.get("category") or ""), priority
+        ])
     if ws.max_row <= 1:
         raise HTTPException(status_code=422, detail="No selected controls contain a rule or operation requirement.")
     stream = io.BytesIO()
