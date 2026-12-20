@@ -9,7 +9,7 @@ from modules.auth import get_current_user
 from models import (
     User, Organization, Assessment, FrameworkVersion, Subsidiary,
     AssessmentWorkflow, RegionalControlSet, RegionalControlSetVersion,
-    RegionalControl, RegionalMandatoryControl, FrameworkRequirement
+    RegionalControl, RegionalMandatoryControl
 )
 from models.organization_region import OrganizationRegion
 from schemas.assessment import AssessmentCreate, AssessmentUpdate, AssessmentResponse, AssessmentStatusUpdate
@@ -144,16 +144,13 @@ def create_assessment(
             RegionalMandatoryControl.regional_control_set_version_id == regional_version.id,
             RegionalMandatoryControl.is_active.is_(True),
         ).all()
-        framework_requirement_ids = [c.framework_requirement_id for c in framework_controls if c.framework_requirement_id]
-        requirement_rows = db.query(FrameworkRequirement).filter(FrameworkRequirement.id.in_(framework_requirement_ids)).all() if framework_requirement_ids else []
-        requirement_by_id = {item.id: item for item in requirement_rows}
         initial_controls = [
             {
                 "control": c.control_code or f"REQ-{c.framework_requirement_id or c.id}",
                 "title": c.control_title,
-                "requirement": (requirement_by_id.get(c.framework_requirement_id).statement if requirement_by_id.get(c.framework_requirement_id) else None) or c.control_description or "",
-                "rule": (requirement_by_id.get(c.framework_requirement_id).rule_text if requirement_by_id.get(c.framework_requirement_id) else None) or c.control_description or "",
-                "operation": ((requirement_by_id.get(c.framework_requirement_id).operation_text or requirement_by_id.get(c.framework_requirement_id).implementation_guidance) if requirement_by_id.get(c.framework_requirement_id) else None) or "",
+                "requirement": c.control_description or "",
+                "rule": c.control_description or "",
+                "operation": c.applicability_justification or "",
                 "criticality": c.priority or "medium",
                 "framework_requirement_id": c.framework_requirement_id,
                 "regional_control_id": c.id,
@@ -164,9 +161,9 @@ def create_assessment(
             {
                 "control": c.control_code,
                 "title": c.title,
-                "requirement": c.description or "",
-                "rule": c.description or "",
-                "operation": "",
+                "requirement": c.description,
+                "rule": c.description,
+                "operation": c.applicability_justification,
                 "criticality": c.priority or "high",
                 "regional_control_id": c.id,
                 "source": "Regional mandatory",

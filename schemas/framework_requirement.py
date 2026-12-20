@@ -15,6 +15,7 @@ class FrameworkRequirementCreate(BaseModel):
     description: str | None = None
     implementation_guidance: str | None = None
     source_evidence_excerpt: str | None = None
+    custom_attributes: dict = Field(default_factory=dict)
 
     requirement_type: str = Field(
         default="general",
@@ -58,6 +59,7 @@ class FrameworkRequirementUpdate(BaseModel):
     description: str | None = None
     implementation_guidance: str | None = None
     source_evidence_excerpt: str | None = None
+    custom_attributes: dict | None = None
     requirement_type: str | None = Field(default=None, max_length=100)
     criticality: Literal["critical", "high", "medium", "low"] | None = None
     applicability: str | None = None
@@ -101,6 +103,7 @@ class FrameworkRequirementResponse(BaseModel):
     description: str | None
     implementation_guidance: str | None
     source_evidence_excerpt: str | None
+    custom_attributes: dict
     requirement_type: str
     criticality: str
     applicability: str | None

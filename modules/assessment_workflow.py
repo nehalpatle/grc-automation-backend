@@ -55,13 +55,19 @@ def _normalise_controls(items: list[dict]) -> list[dict]:
             continue
         seen.add(key)
         title = str(item.get("title") or item.get("control_name") or item.get("name") or item.get("control_title") or number).strip()
-        requirement = str(item.get("requirement") or item.get("rule") or item.get("statement") or item.get("control_requirement") or item.get("description") or "").strip()
-        operation = str(item.get("operation") or item.get("operation_text") or item.get("control_operation") or item.get("implementation_guidance") or "").strip()
-        rule = str(item.get("control_rule") or item.get("rule_text") or item.get("rule") or "").strip()
+        requirement = str(item.get("evaluation_criteria") or item.get("requirement") or item.get("statement") or item.get("control_requirement") or item.get("description") or "").strip()
+        operation = str(item.get("operation") or item.get("operation_text") or item.get("operational_requirement") or item.get("control_operation") or item.get("implementation_guidance") or "").strip()
+        rule = str(item.get("control_rule") or item.get("rule_text") or item.get("rule_requirement") or item.get("rule") or "").strip()
         result.append({
             "control": number,
             "title": title,
             "requirement": requirement,
+            "evaluation_criteria": str(item.get("evaluation_criteria") or item.get("assessment_criteria") or item.get("statement") or requirement).strip(),
+            "assumed_risk": str(item.get("assumed_risk") or item.get("risk_description") or "").strip(),
+            "iso_reference": str(item.get("iso_reference") or item.get("iso_clause") or "").strip(),
+            "section": str(item.get("section") or item.get("clause") or "").strip(),
+            "category": str(item.get("category") or item.get("category_name") or item.get("domain") or "").strip(),
+            "custom_attributes": item.get("custom_attributes") if isinstance(item.get("custom_attributes"), dict) else {},
             "rule": rule or requirement,
             "operation": operation,
             "criticality": str(item.get("criticality") or item.get("priority") or "medium").lower(),
@@ -82,19 +88,25 @@ def _controls_workbook(assessment, controls):
     wb = Workbook()
     ws = wb.active
     ws.title = "Evaluation Controls"
-    ws.append(["Framework Version", "Control Number", "Rule Requirement", "Operation Requirement", "Criticality"])
+    ws.append(["Framework Version", "Control Number", "Control Title", "Evaluation Criteria", "Assumed Risk", "Rule Requirement", "Operation Requirement", "ISO Reference", "Section", "Category", "Criticality"])
     for control in controls:
         number = str(control.get("control") or control.get("control_number") or "").strip()
         if not number:
             continue
         rule = str(control.get("rule") or control.get("requirement") or "").strip()
         operation = str(control.get("operation") or "").strip()
-        if not rule and not operation:
+        evaluation_criteria = str(control.get("evaluation_criteria") or control.get("requirement") or "").strip()
+        if not rule and not operation and not evaluation_criteria:
             continue
         criticality = str(control.get("criticality") or "medium").lower()
         if criticality not in {"critical", "high", "medium", "low"}:
             criticality = "medium"
-        ws.append([str(assessment.framework_version_id), number, rule, operation, criticality])
+        ws.append([
+            str(assessment.framework_version_id), number, str(control.get("title") or ""),
+            evaluation_criteria, str(control.get("assumed_risk") or ""), rule, operation,
+            str(control.get("iso_reference") or ""), str(control.get("section") or ""),
+            str(control.get("category") or ""), criticality
+        ])
     if ws.max_row < 2:
         raise HTTPException(422, "The saved assessment controls do not contain an evaluable rule or operation.")
     stream = io.BytesIO()
@@ -143,43 +155,6 @@ def get_assessment_workflow(assessment_id: int, db: Session = Depends(get_db), c
         if subsidiary and subsidiary.region_id:
             assessment.region_id = subsidiary.region_id
     row = _workflow(db, assessment.id)
-    # Backfill legacy assessment snapshots whose Operation field was populated
-    # with applicability rationale (or left blank) instead of the framework's
-    # actual operation_text / implementation_guidance.
-    saved_controls = list(row.controls or [])
-    requirement_ids = [c.get("framework_requirement_id") for c in saved_controls if isinstance(c, dict) and c.get("framework_requirement_id")]
-    if requirement_ids:
-        from models import FrameworkRequirement
-        requirement_rows = db.query(FrameworkRequirement).filter(FrameworkRequirement.id.in_(requirement_ids)).all()
-        requirement_by_id = {item.id: item for item in requirement_rows}
-        regional_control_ids = [c.get("regional_control_id") for c in saved_controls if isinstance(c, dict) and c.get("regional_control_id")]
-        from models import RegionalControl
-        regional_rows = db.query(RegionalControl).filter(RegionalControl.id.in_(regional_control_ids)).all() if regional_control_ids else []
-        regional_by_id = {item.id: item for item in regional_rows}
-        changed = False
-        for control in saved_controls:
-            requirement = requirement_by_id.get(control.get("framework_requirement_id"))
-            if not requirement:
-                continue
-            actual_operation = (requirement.operation_text or requirement.implementation_guidance or "").strip()
-            actual_rule = (requirement.rule_text or requirement.statement or "").strip()
-            old_regional = regional_by_id.get(control.get("regional_control_id"))
-            old_rationale = str(old_regional.applicability_justification or "").strip() if old_regional else ""
-            saved_operation = str(control.get("operation") or "").strip()
-            if actual_operation and (not saved_operation or (old_rationale and saved_operation == old_rationale)):
-                if saved_operation != actual_operation:
-                    control["operation"] = actual_operation
-                    changed = True
-            saved_rule = str(control.get("rule") or "").strip()
-            old_description = str(old_regional.control_description or "").strip() if old_regional else ""
-            if actual_rule and (not saved_rule or (old_description and saved_rule == old_description)) and saved_rule != actual_rule:
-                control["rule"] = actual_rule
-                changed = True
-            if requirement.statement and not str(control.get("requirement") or "").strip():
-                control["requirement"] = requirement.statement
-                changed = True
-        if changed:
-            row.controls = saved_controls
     db.commit()
     return {
         "assessment_id": assessment.id,
@@ -653,6 +628,170 @@ def export_client_evaluation(assessment_id: int, db: Session = Depends(get_db), 
     return StreamingResponse(io.BytesIO(workbook_bytes), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"})
 
 
+
+
+class ControlReevaluationPayload(BaseModel):
+    rule_review: dict[str, Any] = Field(default_factory=dict)
+    operation_review: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.post("/{assessment_id}/workflow/controls/{control_number}/reevaluate")
+async def reevaluate_single_control(
+    assessment_id: int,
+    control_number: str,
+    payload: ControlReevaluationPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Re-evaluate one saved control using reviewer comments as additional AI context."""
+    assessment = _get_accessible(db, current_user, assessment_id)
+    _require_editor(current_user)
+    row = _workflow(db, assessment.id)
+    control = next((item for item in (row.controls or [])
+                    if str(item.get("control") or "").casefold() == control_number.casefold()), None)
+    if not control:
+        raise HTTPException(404, "Control was not found in this assessment.")
+
+    # Build a one-control workbook so unrelated controls are never re-evaluated.
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Evaluation Controls"
+    ws.append(["Framework Version", "Control Number", "Control Title", "Evaluation Criteria", "Assumed Risk", "Rule Requirement", "Operation Requirement", "ISO Reference", "Section", "Category", "Criticality"])
+    ws.append([
+        str(control.get("framework_version") or assessment.framework_version_id),
+        str(control.get("control") or ""), str(control.get("title") or ""),
+        str(control.get("evaluation_criteria") or control.get("requirement") or ""),
+        str(control.get("assumed_risk") or ""),
+        str(control.get("rule") or control.get("requirement") or ""),
+        str(control.get("operation") or ""), str(control.get("iso_reference") or ""),
+        str(control.get("section") or ""), str(control.get("category") or ""),
+        str(control.get("criticality") or "medium"),
+    ])
+    stream = io.BytesIO()
+    wb.save(stream)
+    stream.seek(0)
+
+    def _review_text(label: str, value: dict[str, Any]) -> str:
+        lines = [label]
+        if value.get("status"):
+            lines.append("Reviewer suggested status: " + str(value["status"]))
+        if value.get("comment"):
+            lines.append("Overall reviewer comment: " + str(value["comment"]))
+        for point in value.get("points") or []:
+            if isinstance(point, dict):
+                lines.append(f"Point {point.get('number', '')} reviewer comment: {point.get('comment', '')}")
+                if point.get("status"):
+                    lines.append(f"Point {point.get('number', '')} reviewer suggested status: {point.get('status')}")
+        return "\\n".join(lines)
+
+    review_context = (
+        "HUMAN REVIEW CONTEXT FOR THIS CONTROL\\n"
+        + _review_text("RULE REVIEW", payload.rule_review)
+        + "\\n\\n"
+        + _review_text("OPERATIONAL REVIEW", payload.operation_review)
+        + "\\n\\nReassess the control independently against the original requirements and evidence. "
+          "Treat reviewer comments as additional context, not as automatically correct facts. "
+          "Do not invent evidence. Return updated Rule and Operation findings and statuses."
+    ).encode("utf-8")
+
+    evidence_uploads = []
+    used_filenames = set()
+
+    def _unique_evidence_filename(original: str) -> str:
+        original = (original or "assessment_evidence.txt").strip()
+        if original.casefold() not in used_filenames:
+            used_filenames.add(original.casefold())
+            return original
+        if "." in original and not original.startswith("."):
+            stem, extension = original.rsplit(".", 1)
+            suffix = extension
+        else:
+            stem, suffix = original, ""
+        index = 2
+        while True:
+            candidate = f"{stem}__{index}" + (f".{suffix}" if suffix else "")
+            if candidate.casefold() not in used_filenames:
+                used_filenames.add(candidate.casefold())
+                return candidate
+            index += 1
+
+    # The same filename can be attached more than once with different contents.
+    # The evaluator rejects duplicate names, so give repeated names deterministic
+    # unique aliases while preserving the original file extensions.
+    seen_evidence_hashes = set()
+    for record in (row.evidence_records or []):
+        digest = record.get("sha256")
+        if not digest or digest in seen_evidence_hashes:
+            continue
+        seen_evidence_hashes.add(digest)
+        stored = db.query(AssessmentEvidenceFile).filter(
+            AssessmentEvidenceFile.assessment_id == assessment.id,
+            AssessmentEvidenceFile.sha256 == digest,
+        ).first()
+        if stored and stored.content:
+            evidence_uploads.append(StarletteUploadFile(
+                filename=_unique_evidence_filename(stored.file_name or "assessment_evidence.txt"),
+                file=io.BytesIO(stored.content),
+            ))
+    evidence_uploads.append(StarletteUploadFile(
+        filename=_unique_evidence_filename("Human_Review_Context.txt"),
+        file=io.BytesIO(review_context)
+    ))
+
+    from compliance_evaluator import evaluate_compliance
+    source_upload = StarletteUploadFile(
+        filename=f"{assessment.assessment_code}_{control_number}_Reevaluation.xlsx",
+        file=stream,
+    )
+    result = await evaluate_compliance(
+        evaluation_file=source_upload,
+        evidence_files=evidence_uploads,
+        evaluation_scope="all",
+        selected_control_numbers="",
+        module1_report=None,
+        response_format="json",
+    )
+    if getattr(result, "status_code", 200) != 200:
+        try:
+            detail = json.loads(result.body.decode("utf-8")).get("detail", "Control re-evaluation failed.")
+        except Exception:
+            detail = "Control re-evaluation failed. Check backend logs."
+        raise HTTPException(getattr(result, "status_code", 502), detail)
+    try:
+        ai_payload = json.loads(result.body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(502, "The evaluation engine returned an invalid response.") from exc
+
+    returned = next((item for item in (ai_payload.get("results") or [])
+                     if str(item.get("control") or "").casefold() == control_number.casefold()), None)
+    if not returned:
+        raise HTTPException(502, "AI did not return an evaluation for the requested control.")
+
+    runs = list(row.evaluation_runs or [])
+    if not runs:
+        raise HTTPException(409, "Run the initial AI evaluation before re-evaluating an individual control.")
+    latest = dict(runs[-1])
+    merged = [dict(item) for item in (latest.get("results") or [])]
+    replaced = False
+    for index, item in enumerate(merged):
+        if str(item.get("control") or "").casefold() == control_number.casefold():
+            merged[index] = returned
+            replaced = True
+            break
+    if not replaced:
+        merged.append(returned)
+    latest["results"] = merged
+    latest["status"] = "ai_completed"
+    latest["last_control_reevaluated"] = control_number
+    latest["last_control_reevaluated_at"] = _now()
+    latest["last_control_reevaluated_by"] = current_user.id
+    runs[-1] = latest
+    row.evaluation_runs = runs
+    db.commit()
+    return {"message": f"Control {control_number} re-evaluated and saved.", "control": returned,
+            "run_number": latest.get("run_number"), "results": merged}
+
+
 @router.post("/{assessment_id}/workflow/reevaluate")
 async def reevaluate_full_assessment(
     assessment_id: int,
@@ -681,13 +820,16 @@ async def reevaluate_full_assessment(
     wb = Workbook()
     ws = wb.active
     ws.title = "Evaluation Controls"
-    ws.append(["Framework Version", "Control Number", "Rule Requirement", "Operation Requirement", "Criticality"])
+    ws.append(["Framework Version", "Control Number", "Control Title", "Evaluation Criteria", "Assumed Risk", "Rule Requirement", "Operation Requirement", "ISO Reference", "Section", "Category", "Criticality"])
     for control in row.controls:
         ws.append([
             str(control.get("framework_version") or assessment.framework_version_id),
-            str(control.get("control") or ""),
+            str(control.get("control") or ""), str(control.get("title") or ""),
+            str(control.get("evaluation_criteria") or control.get("requirement") or ""),
+            str(control.get("assumed_risk") or ""),
             str(control.get("rule") or control.get("requirement") or ""),
-            str(control.get("operation") or ""),
+            str(control.get("operation") or ""), str(control.get("iso_reference") or ""),
+            str(control.get("section") or ""), str(control.get("category") or ""),
             str(control.get("criticality") or "medium"),
         ])
     stream = io.BytesIO(); wb.save(stream); stream.seek(0)

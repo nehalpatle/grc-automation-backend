@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import difflib
 from collections import Counter
 from pathlib import Path
 from typing import Literal
@@ -152,7 +153,13 @@ EXTRACTION REQUIREMENTS:
    directly support the extracted statement. If no verifiable excerpt exists,
    do not return that control.
 7. Keep separately labelled rule text, operational steps and implementation
-   guidance in their respective fields. Do not combine rule and operation.
+   guidance in their respective fields. Do not combine rule and operation. For
+   spreadsheet rows only: if Rule Requirement or Operational Requirement is
+   genuinely absent/blank in the source row, propose a concise AI-generated
+   rule or operational requirement using that row's Control ID, Control Title,
+   Evaluation Criteria and other source context. Never replace a non-empty
+   source cell. Mark generated values in field_provenance as "ai_generated";
+   preserve source values with provenance "excel".
 8. Map each control to category_name and, where available, category_code and
    category_path. If the source has no category structure, use null.
 9. Keep source_page and source_clause only when explicitly available.
@@ -203,7 +210,9 @@ Required JSON structure:
       "source_page": null,
       "source_clause": null,
       "source_row": null,
-      "evidence_excerpt": "verbatim source excerpt"
+      "evidence_excerpt": "verbatim source excerpt",
+      "custom_attributes": {{"Original source column heading": "verbatim cell value for every non-standard column"}},
+      "field_provenance": {{"rule": "excel or ai_generated", "operation": "excel or ai_generated"}}
     }}
   ],
   "warnings": [],
@@ -406,6 +415,204 @@ def merge_extraction_results(results):
     return merged
 
 
+def extract_spreadsheet_preview(filename, content):
+    """Return a lossless, read-only table preview for uploaded Excel workbooks."""
+    if Path(filename or "").suffix.lower() != ".xlsx":
+        return None
+    try:
+        from io import BytesIO
+        from openpyxl import load_workbook
+        workbook = load_workbook(BytesIO(content), read_only=True, data_only=False)
+        sheets = []
+        for worksheet in workbook.worksheets:
+            rows = list(worksheet.iter_rows(values_only=True))
+            if not rows:
+                continue
+            headers = [str(value).strip() if value is not None else f"Column {i + 1}" for i, value in enumerate(rows[0])]
+            # Keep blank/duplicate headers distinct in the preview; values remain unchanged.
+            seen = {}
+            unique_headers = []
+            for index, header in enumerate(headers):
+                base = header or f"Column {index + 1}"
+                seen[base] = seen.get(base, 0) + 1
+                unique_headers.append(base if seen[base] == 1 else f"{base} ({seen[base]})")
+            records = []
+            for row_number, row in enumerate(rows[1:], start=2):
+                if not any(value is not None and str(value).strip() for value in row):
+                    continue
+                records.append({"source_row": row_number, "values": {unique_headers[i]: (value.isoformat() if hasattr(value, "isoformat") else value) for i, value in enumerate(row) if i < len(unique_headers)}})
+            sheets.append({"sheet_name": worksheet.title, "columns": unique_headers, "rows": records, "row_count": len(records), "column_count": len(unique_headers)})
+        workbook.close()
+        return {"sheets": sheets, "row_count": sum(item["row_count"] for item in sheets), "column_count": max((item["column_count"] for item in sheets), default=0)}
+    except Exception as exc:
+        logger.warning("Could not build workbook preview: %s", exc)
+        return {"sheets": [], "row_count": 0, "column_count": 0, "warning": "Excel table preview could not be read; AI extraction preview is still available."}
+
+
+# Canonical spreadsheet header aliases. Header matching is intentionally
+# tolerant: exact aliases are preferred, then semantic token rules and a
+# conservative fuzzy match are used. Original headings and values are always
+# retained in custom_attributes, even when no standard field can be inferred.
+_EXCEL_HEADER_ALIASES = {
+    "control_id": {"control id", "control number", "control no", "control #", "id", "reference", "control reference", "requirement id", "requirement number", "safeguard id", "control identifier", "unique control id"},
+    "iso_reference": {"iso reference", "iso ref", "iso clause", "iso control reference", "standard reference", "standard clause", "iso 27001 reference", "clause reference", "reference standard"},
+    "section": {"section", "domain", "clause", "chapter", "part", "topic", "control section", "iso section"},
+    "category": {"category", "control category", "control family", "domain category", "control domain", "family", "group", "control group", "classification"},
+    "control_title": {"control title", "control name", "title", "name", "requirement name", "requirement title", "safeguard title", "control objective"},
+    "assumed_risk": {"assumed risk", "risk", "risk description", "risk scenario", "associated risk", "potential risk", "risk statement", "risk event", "threat risk"},
+    "evaluation_criteria": {"evaluation criteria", "control statement", "control requirement", "requirement statement", "statement", "control description", "assessment criteria", "verification criteria", "audit criteria", "test criteria", "expected outcome", "objective evidence criteria"},
+    "rule_requirement": {"rule requirement", "rule", "rules", "policy requirement", "rule text", "mandatory rule", "policy rule", "governing rule", "compliance rule", "normative requirement", "shall requirement", "must requirement"},
+    "operational_requirement": {"operational requirement", "operation requirement", "operation", "operations", "operational steps", "procedure", "operating procedure", "operational control", "implementation steps", "process requirement", "how to implement", "execution requirement", "operating requirement", "operational practice"},
+    "implementation_guidance": {"implementation guidance", "guidance", "implementation notes", "recommendations", "implementation recommendation", "how to comply"},
+    "verified_source_excerpt": {"verified source excerpt", "source excerpt", "evidence excerpt", "source evidence excerpt", "verbatim excerpt", "source quotation"},
+}
+
+_FIELD_HINTS = {
+    "control_id": ({"control", "requirement", "safeguard", "item"}, {"id", "no", "number", "code", "ref", "reference", "identifier"}),
+    "iso_reference": ({"iso", "standard", "framework", "clause"}, {"ref", "reference", "clause", "number", "mapping"}),
+    "section": ({"section", "domain", "chapter", "part", "clause", "pillar"}, set()),
+    "category": ({"category", "family", "group", "domain", "classification", "type"}, {"control", "requirement", "risk"}),
+    "control_title": ({"control", "requirement", "safeguard", "measure"}, {"title", "name", "objective", "subject"}),
+    "assumed_risk": ({"risk", "threat", "exposure"}, {"assumed", "description", "scenario", "impact", "statement", "event"}),
+    "evaluation_criteria": ({"evaluation", "assessment", "verification", "audit", "test", "control", "requirement"}, {"criteria", "statement", "description", "expectation", "objective", "measure"}),
+    "rule_requirement": ({"rule", "policy", "regulatory", "normative", "mandatory", "governing"}, {"requirement", "text", "statement", "rule", "policy", "standard"}),
+    "operational_requirement": ({"operational", "operation", "operating", "procedure", "process", "execution", "implementation"}, {"requirement", "steps", "activity", "procedure", "practice", "instruction", "process"}),
+    "implementation_guidance": ({"implementation", "guidance", "recommendation"}, {"guidance", "notes", "instructions", "recommendation", "approach"}),
+    "verified_source_excerpt": ({"source", "evidence", "verified", "verbatim"}, {"excerpt", "quotation", "quote", "text", "extract"}),
+}
+
+
+def _header_key(value):
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").strip().casefold()).strip()
+
+
+def _infer_excel_header_field(header):
+    key = _header_key(header)
+    if not key:
+        return None
+    # Exact canonical alias match first.
+    for field, aliases in _EXCEL_HEADER_ALIASES.items():
+        if key in {_header_key(alias) for alias in aliases}:
+            return field
+
+    tokens = set(key.split())
+    # Distinguish rule/policy requirements from operational/process requirements.
+    if tokens & {"rule", "policy", "regulatory", "normative", "mandatory", "governing"}:
+        return "rule_requirement" if tokens & {"rule", "policy", "requirement", "text", "statement", "mandatory", "normative"} else None
+    if tokens & {"operational", "operation", "operating", "procedure", "process", "execution"}:
+        return "operational_requirement"
+
+    for field, (primary, secondary) in _FIELD_HINTS.items():
+        if tokens & primary and (not secondary or tokens & secondary):
+            return field
+
+    # Conservative fuzzy matching for spelling/format variations, not arbitrary
+    # semantic guesses. AI extraction remains the fallback for unknown headings.
+    aliases = [(field, _header_key(alias)) for field, values in _EXCEL_HEADER_ALIASES.items() for alias in values]
+    best_field, best_score = None, 0.0
+    for field, alias in aliases:
+        score = difflib.SequenceMatcher(None, key, alias).ratio()
+        if score > best_score:
+            best_field, best_score = field, score
+    return best_field if best_score >= 0.88 else None
+
+
+def _excel_row_to_control(sheet_name, source_row, values):
+    """Build a control directly from Excel cells, preserving every source column."""
+    picked = {}
+    header_mapping = {}
+    for heading, value in (values or {}).items():
+        field = _infer_excel_header_field(heading)
+        if field and value not in (None, "") and field not in picked:
+            picked[field] = value
+            header_mapping[str(heading)] = field
+
+    def clean(value):
+        if value is None:
+            return ""
+        if isinstance(value, (dict, list)):
+            return str(value)
+        return str(value).strip()
+
+    control_id = clean(picked.get("control_id"))
+    title = clean(picked.get("control_title"))
+    statement = clean(picked.get("evaluation_criteria"))
+    # Preserve all source headings and raw cell values, including unmapped columns.
+    custom = {str(k): v for k, v in (values or {}).items()}
+    custom["_vigilant_source_row"] = source_row
+    custom["_vigilant_source_sheet"] = sheet_name
+    custom["_vigilant_header_mapping"] = header_mapping
+    for field in ("iso_reference", "section", "assumed_risk"):
+        if field in picked:
+            custom[field] = picked[field]
+
+    excerpt = clean(picked.get("verified_source_excerpt"))
+    if not excerpt:
+        excerpt = " | ".join(f"{k}: {clean(v)}" for k, v in (values or {}).items() if clean(v))[:500]
+
+    rule_value = clean(picked.get("rule_requirement"))
+    operation_value = clean(picked.get("operational_requirement"))
+    return {
+        "original_reference": control_id or None,
+        "control_id": control_id or None,
+        "title": title or control_id or f"Excel row {source_row}",
+        "statement": statement or title or control_id,
+        "rule": rule_value or None,
+        "operation": operation_value or None,
+        "implementation_guidance": clean(picked.get("implementation_guidance")) or None,
+        "description": clean(picked.get("assumed_risk")) or None,
+        "category_name": clean(picked.get("category")) or None,
+        "source_row": source_row,
+        "source_sheet": sheet_name,
+        "evidence_excerpt": excerpt,
+        "custom_attributes": custom,
+        "field_provenance": {
+            "rule": "excel" if rule_value else "missing_in_source",
+            "operation": "excel" if operation_value else "missing_in_source",
+        },
+    }
+
+def build_deterministic_excel_controls(spreadsheet_preview):
+    controls = []
+    for sheet in (spreadsheet_preview or {}).get("sheets", []):
+        for row in sheet.get("rows", []):
+            control = _excel_row_to_control(sheet.get("sheet_name") or "Sheet", row.get("source_row"), row.get("values") or {})
+            # Ignore title/header/notes rows that have no meaningful control identity or content.
+            if control.get("original_reference") or control.get("statement"):
+                controls.append(control)
+    return controls
+
+
+def enrich_excel_controls_from_ai(excel_controls, ai_controls):
+    """Use AI only to fill Rule/Operation cells that are genuinely absent in Excel."""
+    ai_by_row = {}
+    ai_by_id = {}
+    for item in ai_controls or []:
+        if not isinstance(item, dict):
+            continue
+        row = item.get("source_row")
+        if row is not None:
+            ai_by_row[str(row).strip()] = item
+        ref = normalize_text(item.get("original_reference") or item.get("control_id"))
+        if ref:
+            ai_by_id[ref] = item
+    for control in excel_controls:
+        ai = ai_by_row.get(str(control.get("source_row"))) or ai_by_id.get(normalize_text(control.get("original_reference")))
+        if not ai:
+            continue
+        for target, candidates in (("rule", ("rule", "rule_requirement")), ("operation", ("operation", "operations", "operational_requirement"))):
+            if not control.get(target):
+                value = next((ai.get(key) for key in candidates if ai.get(key)), None)
+                if isinstance(value, list):
+                    value = "\n".join(str(v) for v in value)
+                if value:
+                    control[target] = str(value).strip()
+                    control.setdefault("field_provenance", {})[target] = "ai_generated"
+        if not control.get("implementation_guidance") and ai.get("implementation_guidance"):
+            control["implementation_guidance"] = ai["implementation_guidance"]
+    return excel_controls
+
+
 @router.post("/preview")
 async def preview_framework_ingestion(
     source_method: str = Form(...),
@@ -571,6 +778,7 @@ async def preview_framework_ingestion(
     }
 
     source_filename = None
+    spreadsheet_preview = None
 
     if file is not None:
         source_filename = Path(file.filename or "").name
@@ -596,6 +804,7 @@ async def preview_framework_ingestion(
                 detail="The uploaded file is empty.",
             )
 
+        spreadsheet_preview = extract_spreadsheet_preview(source_filename, content)
         extracted = extract_evidence(source_filename, content)
 
         if extracted.get("readability") not in {
@@ -675,6 +884,13 @@ async def preview_framework_ingestion(
     if not isinstance(observations, list):
         observations = []
 
+    # For XLSX, the workbook is the source of truth. Build one control per
+    # meaningful data row deterministically, then use AI only to enrich blank
+    # Rule/Operation fields. This prevents AI omissions from dropping columns.
+    if spreadsheet_preview and spreadsheet_preview.get("sheets"):
+        deterministic_controls = build_deterministic_excel_controls(spreadsheet_preview)
+        controls = enrich_excel_controls_from_ai(deterministic_controls, controls)
+
     verified_controls = []
     rejected_controls = []
 
@@ -698,7 +914,8 @@ async def preview_framework_ingestion(
             })
             continue
 
-        if not validate_evidence_excerpt(control, text_content):
+        is_excel_row = bool(spreadsheet_preview and control.get("source_row") is not None and control.get("source_sheet"))
+        if not is_excel_row and not validate_evidence_excerpt(control, text_content):
             rejected_controls.append({
                 "index": index,
                 "reason": (
@@ -711,8 +928,8 @@ async def preview_framework_ingestion(
         control["title"] = title
         control["statement"] = statement
         # Keep rule, operation and implementation guidance as distinct fields.
-        control["rule"] = str(control.get("rule") or "").strip() or None
-        operation_value = control.get("operation") or control.get("operations")
+        control["rule"] = str(control.get("rule") or control.get("rule_requirement") or "").strip() or None
+        operation_value = control.get("operation") or control.get("operations") or control.get("operational_requirement")
         if isinstance(operation_value, list):
             operation_value = "\n".join(str(item) for item in operation_value)
         control["operation"] = str(operation_value or "").strip() or None
@@ -762,6 +979,14 @@ async def preview_framework_ingestion(
             "source segments were merged without changing distinct requirements."
         )
 
+    if spreadsheet_preview and verified_controls:
+        missing_rule = sum(1 for item in verified_controls if not item.get("rule"))
+        missing_operation = sum(1 for item in verified_controls if not item.get("operation"))
+        if missing_rule or missing_operation:
+            warnings.append(
+                f"AI could not safely propose every missing requirement: {missing_rule} control(s) still have no Rule Requirement and {missing_operation} control(s) still have no Operational Requirement. Review these source rows."
+            )
+
     if not verified_controls:
         warnings.append(
             "No verifiable control requirements were extracted. "
@@ -792,6 +1017,7 @@ async def preview_framework_ingestion(
         "sources": research_sources,
         "failed_sources": research_failures,
         "source_filename": source_filename,
+        "spreadsheet_preview": spreadsheet_preview,
         "extraction": {
             "readability": extracted.get("readability"),
             "note": extracted.get("note"),
@@ -1026,6 +1252,7 @@ def save_framework_ingestion(
                 description=control.get("description"),
                 implementation_guidance=(str(guidance) if guidance is not None else None),
                 source_evidence_excerpt=str(control.get("evidence_excerpt") or "").strip() or None,
+                custom_attributes={**(control.get("custom_attributes") if isinstance(control.get("custom_attributes"), dict) else {}), **({"_vigilant_field_provenance": control.get("field_provenance")} if isinstance(control.get("field_provenance"), dict) else {})},
                 requirement_type=str(control.get("requirement_type") or "general")[:100],
                 criticality=(
                     str(control.get("criticality") or "medium").lower()

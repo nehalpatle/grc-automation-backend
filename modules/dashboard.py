@@ -20,6 +20,7 @@ from models import (
     FrameworkVersion,
     FrameworkRequirement,
     User,
+    AssessmentWorkflow,
 )
 from services.permission_service import require_permission
 
@@ -454,6 +455,176 @@ def get_dashboard_summary(
         organization_ids,
     ) if organization_ids else None
 
+    # Organization-wide control evaluation aggregation. Each assessment contributes
+    # its saved control scope once; the latest persisted evaluation run supplies
+    # the status of each control.
+    control_metrics = {"total": 0, "met": 0, "not_confirmed": 0, "partially_confirmed": 0}
+    regional_control_metrics = {}
+    regional_framework_coverage = {}
+
+    # Start with the complete active framework catalogue available to this
+    # organization. This keeps frameworks with no assessment data visible.
+    framework_coverage = {}
+    framework_by_id = {}
+    framework_by_name = {}
+    requirement_framework_map = {}
+    version_framework_map = {}
+    if organization_ids:
+        catalogue_rows = (
+            db.query(Framework, FrameworkVersion)
+            .outerjoin(FrameworkVersion, FrameworkVersion.framework_id == Framework.id)
+            .filter(
+                Framework.is_active.is_(True),
+                (Framework.organization_id.is_(None) | Framework.organization_id.in_(organization_ids)),
+            )
+            .all()
+        )
+        for framework, version in catalogue_rows:
+            framework_by_id[framework.id] = framework
+            framework_by_name.setdefault(str(framework.name or "").strip().casefold(), framework)
+            framework_coverage.setdefault(framework.id, {
+                "framework_id": framework.id,
+                "name": framework.name,
+                "total": 0,
+                "met": 0,
+                "partially_confirmed": 0,
+                "not_confirmed": 0,
+            })
+            if version:
+                version_framework_map[version.id] = framework.id
+
+        requirement_rows = (
+            db.query(FrameworkRequirement.id, FrameworkVersion.framework_id)
+            .join(FrameworkVersion, FrameworkVersion.id == FrameworkRequirement.framework_version_id)
+            .join(Framework, Framework.id == FrameworkVersion.framework_id)
+            .filter(
+                Framework.is_active.is_(True),
+                (Framework.organization_id.is_(None) | Framework.organization_id.in_(organization_ids)),
+            )
+            .all()
+        )
+        requirement_framework_map = {requirement_id: framework_id for requirement_id, framework_id in requirement_rows}
+        # Initialize every active framework for every region so region dashboards
+        # can show the full catalogue with zero/Not assessed where appropriate.
+        for region in regional_overview:
+            regional_framework_coverage[region["region_id"]] = {
+                framework_id: {**item, "total": 0, "met": 0, "partially_confirmed": 0, "not_confirmed": 0}
+                for framework_id, item in framework_coverage.items()
+            }
+
+    open_gap_items = []
+    completed_action_items = []
+
+    if organization_ids:
+        workflow_rows = (
+            db.query(Assessment, AssessmentWorkflow)
+            .join(AssessmentWorkflow, AssessmentWorkflow.assessment_id == Assessment.id)
+            .filter(Assessment.organization_id.in_(organization_ids))
+            .all()
+        )
+        for assessment, workflow in workflow_rows:
+            controls = workflow.controls or []
+            runs = workflow.evaluation_runs or []
+            latest_results = runs[-1].get("results", []) if runs and isinstance(runs[-1], dict) else []
+            result_by_control = {str(item.get("control") or "").strip().casefold(): item
+                                 for item in latest_results if isinstance(item, dict)}
+            region_key = assessment.region_id
+            region_bucket = regional_control_metrics.setdefault(region_key, {"total": 0, "met": 0, "not_confirmed": 0, "partially_confirmed": 0})
+            for control in controls:
+                if not isinstance(control, dict):
+                    continue
+                control_id = str(control.get("control") or control.get("control_id") or control.get("id") or "").strip()
+                if not control_id:
+                    continue
+                result = result_by_control.get(control_id.casefold(), {})
+                raw_status = str(result.get("status") or result.get("overall_status") or result.get("compliance_status") or "").strip().upper().replace("_", " ")
+                # Evaluator payloads can contain rule/operation section statuses.
+                if not raw_status:
+                    sections = [result.get(k, {}).get("status", "") for k in ("rule", "operation") if isinstance(result.get(k), dict)]
+                    section_statuses = [str(x).upper().replace("_", " ") for x in sections if x]
+                    if section_statuses:
+                        raw_status = "CONFIRMED" if all(x == "CONFIRMED" for x in section_statuses) else ("PARTIALLY CONFIRMED" if "PARTIALLY CONFIRMED" in section_statuses or "CONFIRMED" in section_statuses else "NOT CONFIRMED")
+                control_metrics["total"] += 1
+                region_bucket["total"] += 1
+                status_key = None
+                if raw_status in {"CONFIRMED", "MET", "COMPLIANT"}:
+                    status_key = "met"
+                elif raw_status in {"PARTIALLY CONFIRMED", "PARTIAL", "PARTIALLY MET"}:
+                    status_key = "partially_confirmed"
+                elif raw_status in {"NOT CONFIRMED", "NOT MET", "NON COMPLIANT", "NON-COMPLIANT"}:
+                    status_key = "not_confirmed"
+                if status_key:
+                    control_metrics[status_key] += 1
+                    region_bucket[status_key] += 1
+                detail = {"assessment_id": assessment.id, "assessment_name": assessment.assessment_name, "region_id": assessment.region_id, "subsidiary_id": assessment.subsidiary_id, "control_id": control_id, "control_title": control.get("title") or control.get("control_title") or control_id, "status": raw_status or "NOT EVALUATED", "criticality": str(control.get("criticality") or control.get("assumed_risk") or "medium").lower()}
+                if status_key in {"not_confirmed", "partially_confirmed"}:
+                    open_gap_items.append(detail)
+                elif status_key == "met":
+                    completed_action_items.append(detail)
+
+                # Resolve the framework at control level first. Regional control
+                # sets can contain controls from several frameworks in one assessment,
+                # so Assessment.framework_version_id is only a legacy fallback.
+                framework_id = None
+                requirement_id = control.get("framework_requirement_id")
+                try:
+                    requirement_id = int(requirement_id) if requirement_id is not None else None
+                except (TypeError, ValueError):
+                    requirement_id = None
+                if requirement_id is not None:
+                    framework_id = requirement_framework_map.get(requirement_id)
+                if framework_id is None:
+                    raw_version_id = control.get("framework_version_id")
+                    try:
+                        raw_version_id = int(raw_version_id) if raw_version_id is not None else None
+                    except (TypeError, ValueError):
+                        raw_version_id = None
+                    if raw_version_id is not None:
+                        framework_id = version_framework_map.get(raw_version_id)
+                if framework_id is None:
+                    framework_label = str(control.get("framework") or control.get("framework_name") or "").strip()
+                    matched_framework = framework_by_name.get(framework_label.casefold()) if framework_label else None
+                    framework_id = matched_framework.id if matched_framework else None
+                if framework_id is None and assessment.framework_version_id:
+                    framework_id = version_framework_map.get(assessment.framework_version_id)
+
+                if framework_id in framework_coverage:
+                    bucket = framework_coverage[framework_id]
+                    bucket["total"] += 1
+                    if status_key == "met":
+                        bucket["met"] += 1
+                    elif status_key == "partially_confirmed":
+                        bucket["partially_confirmed"] += 1
+                    elif status_key == "not_confirmed":
+                        bucket["not_confirmed"] += 1
+                    regional_bucket = regional_framework_coverage.get(region_key, {}).get(framework_id)
+                    if regional_bucket is not None:
+                        regional_bucket["total"] += 1
+                        if status_key == "met":
+                            regional_bucket["met"] += 1
+                        elif status_key == "partially_confirmed":
+                            regional_bucket["partially_confirmed"] += 1
+                        elif status_key == "not_confirmed":
+                            regional_bucket["not_confirmed"] += 1
+
+    total_requirements = control_metrics["total"]
+    compliance_percent = round(control_metrics["met"] / total_requirements * 100, 1) if total_requirements else 0
+    risk_percent = round(control_metrics["not_confirmed"] / total_requirements * 100, 1) if total_requirements else 0
+    regional_compliance = []
+    for region in regional_overview:
+        counts = regional_control_metrics.get(region["region_id"], {"total": 0, "met": 0, "not_confirmed": 0, "partially_confirmed": 0})
+        region_framework_items = [
+            {**item,
+             "coverage_percent": round(item["met"] / item["total"] * 100, 1) if item["total"] else 0,
+             "assessment_status": "assessed" if item["total"] else "not_assessed",
+             "not_assessed": item["total"] == 0}
+            for item in regional_framework_coverage.get(region["region_id"], {}).values()
+        ]
+        regional_compliance.append({**region, "control_metrics": counts, "framework_coverage": region_framework_items})
+    framework_coverage_items = [{**item, "coverage_percent": round(item["met"] / item["total"] * 100, 1) if item["total"] else 0, "assessment_status": "assessed" if item["total"] else "not_assessed", "not_assessed": item["total"] == 0} for item in framework_coverage.values()]
+    priority = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    open_gap_items.sort(key=lambda item: (priority.get(item["criticality"], 4), item["control_id"]))
+
     assessment_summary = classify_assessments(
         assessment_query.with_entities(
             Assessment.status,
@@ -559,14 +730,13 @@ def get_dashboard_summary(
             "frameworks_in_use": {
                 "total": frameworks_in_use,
             },
-            "regional_overview": regional_overview,            "compliance": {
-                "available": False,
-                "status": "not_calculated",
-            },
-            "risk": {
-                "available": False,
-                "status": "not_calculated",
-            },
+            "regional_overview": regional_overview,            "compliance": {"available": total_requirements > 0, "percent": compliance_percent, "met": control_metrics["met"], "total": total_requirements},
+            "risk": {"available": total_requirements > 0, "percent": risk_percent, "not_confirmed": control_metrics["not_confirmed"], "total": total_requirements},
+            "control_metrics": control_metrics,
+            "open_gaps": {"total": control_metrics["not_confirmed"] + control_metrics["partially_confirmed"], "items": open_gap_items},
+            "completed_actions": {"total": control_metrics["met"], "items": completed_action_items},
+            "regional_compliance": regional_compliance,
+            "framework_coverage": framework_coverage_items,
         },
         "organizations": organization_items,
         "pagination": {

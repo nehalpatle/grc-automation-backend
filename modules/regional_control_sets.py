@@ -179,6 +179,16 @@ def version_response(db, version):
         RegionalMandatoryControl.is_active.is_(True),
     ).order_by(RegionalMandatoryControl.id).all()
 
+    requirement_ids = [c.framework_requirement_id for c in controls if c.framework_requirement_id]
+    requirements = {}
+    if requirement_ids:
+        requirements = {
+            item.id: item
+            for item in db.query(FrameworkRequirement).filter(
+                FrameworkRequirement.id.in_(requirement_ids)
+            ).all()
+        }
+
     return {
         "id": version.id,
         "regional_control_set_id": version.regional_control_set_id,
@@ -202,6 +212,11 @@ def version_response(db, version):
                 "priority": c.priority,
                 "is_mandatory": c.is_mandatory,
                 "selection_source": c.selection_source,
+                "rule_text": getattr(requirements.get(c.framework_requirement_id), "rule_text", None),
+                "operation_text": getattr(requirements.get(c.framework_requirement_id), "operation_text", None),
+                "implementation_guidance": getattr(requirements.get(c.framework_requirement_id), "implementation_guidance", None),
+                "source_evidence_excerpt": getattr(requirements.get(c.framework_requirement_id), "source_evidence_excerpt", None),
+                "custom_attributes": getattr(requirements.get(c.framework_requirement_id), "custom_attributes", {}) or {},
             }
             for c in controls
         ],
